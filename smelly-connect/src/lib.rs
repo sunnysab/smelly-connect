@@ -4,6 +4,7 @@ pub mod domain;
 pub mod error;
 pub mod integration;
 pub mod kernel;
+pub mod packet;
 pub mod protocol;
 pub mod proxy;
 pub mod resolver;
@@ -25,3 +26,5 @@ pub use session::EasyConnectSession as Session;
 pub use session::LocalRouteOverrides;
 pub use smelly_tls::ServerCertPolicy;
 pub use target::TargetAddr;
+
+pub use packet::{PacketSender, PacketSession, PacketSessionError};

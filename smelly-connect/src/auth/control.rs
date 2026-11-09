@@ -207,10 +207,30 @@ pub async fn spawn_legacy_packet_device_for_server_with_policy(
     legacy_cipher_hint: Option<&str>,
     server_cert_policy: ServerCertPolicy,
 ) -> Result<(PacketDevice, mpsc::Receiver<Vec<u8>>), Error> {
-    let server_identity = configured_server_identity(server);
+    let (recv, send) = open_packet_tunnels_for_server(
+        server,
+        addr,
+        token,
+        client_ip,
+        legacy_cipher_hint,
+        server_cert_policy,
+    )
+    .await?;
+    packet_device_from_tunnels(recv, send)
+}
+
+pub(crate) async fn open_packet_tunnels_for_server(
+    server: &str,
+    addr: SocketAddr,
+    token: &crate::protocol::DerivedToken,
+    client_ip: Ipv4Addr,
+    legacy_cipher_hint: Option<&str>,
+    server_cert_policy: ServerCertPolicy,
+) -> Result<(TunnelConnection, TunnelConnection), Error> {
+    let identity = configured_server_identity(server);
     let recv = open_stream_tunnel(
         addr,
-        &server_identity,
+        &identity,
         crate::protocol::build_recv_handshake(token, client_ip),
         0x01,
         legacy_cipher_hint,
@@ -219,14 +239,14 @@ pub async fn spawn_legacy_packet_device_for_server_with_policy(
     .await?;
     let send = open_stream_tunnel(
         addr,
-        &server_identity,
+        &identity,
         crate::protocol::build_send_handshake(token, client_ip),
         0x02,
         legacy_cipher_hint,
         &server_cert_policy,
     )
     .await?;
-    packet_device_from_tunnels(recv, send)
+    Ok((recv, send))
 }
 
 pub(crate) fn packet_device_from_tunnels(

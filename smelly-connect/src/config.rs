@@ -91,6 +91,54 @@ impl EasyConnectConfig {
         self.default_bootstrap(state).await
     }
 
+    /// Authenticate and connect a raw packet session without a smoltcp stack.
+    ///
+    /// Resources are returned for the caller to enforce. This API currently uses
+    /// the existing control/TLS connectors; platform socket protection must be
+    /// supplied by an embedding adapter before use as an Android VPN backend.
+    /// Stream-stack ICMP keepalive configuration is rejected in raw packet mode.
+    pub async fn connect_packets(self) -> Result<crate::PacketSession, Error> {
+        if self.icmp_keepalive.is_some() {
+            return Err(Error::Integration(
+                crate::error::IntegrationError::ClientBuildFailed(
+                    "ICMP stream keepalive is not supported in raw packet mode".to_string(),
+                ),
+            ));
+        }
+        let state = run_control_plane(&self).await?;
+        let addr = crate::auth::control::resolve_server_addr_async(&self.server).await?;
+        let token = crate::auth::control::request_token_async_with_policy(
+            &self.server,
+            &state.authorized_twfid,
+            self.server_cert_policy.clone(),
+        )
+        .await?;
+        let (client_ip, lease) = crate::auth::control::request_ip_via_tunnel_with_conn_for_server(
+            &self.server,
+            addr,
+            &token,
+            state.legacy_cipher_hint.as_deref(),
+            self.server_cert_policy.clone(),
+        )
+        .await?;
+        let (recv, send) = crate::auth::control::open_packet_tunnels_for_server(
+            &self.server,
+            addr,
+            &token,
+            client_ip,
+            state.legacy_cipher_hint.as_deref(),
+            self.server_cert_policy.clone(),
+        )
+        .await?;
+        Ok(crate::PacketSession::from_tunnels(
+            client_ip,
+            state.resources,
+            lease,
+            recv,
+            send,
+        ))
+    }
+
     pub(crate) fn control_base_url(&self) -> String {
         self.base_url
             .clone()
