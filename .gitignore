@@ -1,5 +1,6 @@
 .idea/
 .worktrees/
+/.worktree/
 /target/
 /tmp/
 /config.toml
