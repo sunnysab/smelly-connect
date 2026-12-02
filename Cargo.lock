@@ -1880,12 +1880,12 @@ dependencies = [
  "hmac",
  "md-5",
  "rc4",
- "reqwest",
  "rsa",
  "rustls",
  "rustls-native-certs",
  "sha1",
  "tokio",
+ "tokio-rustls",
  "webpki-roots",
  "x509-cert",
 ]

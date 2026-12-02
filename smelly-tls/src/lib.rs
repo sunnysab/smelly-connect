@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 #[cfg(feature = "tokio")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
@@ -22,12 +21,6 @@ use x509_cert::Certificate;
 use x509_cert::der::Decode;
 #[cfg(feature = "tokio")]
 use x509_cert::der::Encode;
-#[cfg(feature = "tokio")]
-use x509_cert::der::asn1::Ia5String;
-#[cfg(feature = "tokio")]
-use x509_cert::ext::pkix::AuthorityInfoAccessSyntax;
-#[cfg(feature = "tokio")]
-use x509_cert::ext::pkix::name::GeneralName;
 
 pub const TLS11: u16 = 0x0302;
 pub const TLS_RSA_WITH_RC4_128_SHA: u16 = 0x0005;
@@ -177,22 +170,86 @@ fn root_store_for_policy(policy: &ServerCertPolicy) -> io::Result<Option<RootCer
 
 #[cfg(feature = "tokio")]
 async fn verify_server_certificate_chain(
+    addr: SocketAddr,
     certificate_chain: &[Vec<u8>],
     server_name: &str,
     policy: &ServerCertPolicy,
 ) -> io::Result<()> {
     let roots = root_store_for_policy(policy)?;
-    match verify_server_certificate_chain_with_roots(certificate_chain, server_name, roots.as_ref())
-    {
-        Ok(()) => Ok(()),
-        Err(err) if err.to_string().contains("UnknownIssuer") => {
-            let augmented =
-                augment_certificate_chain_via_aia(certificate_chain, server_name, roots.as_ref())
-                    .await?;
-            verify_server_certificate_chain_with_roots(&augmented, server_name, roots.as_ref())
-        }
-        Err(err) => Err(err),
+    let original_error = match verify_server_certificate_chain_with_roots(
+        certificate_chain,
+        server_name,
+        roots.as_ref(),
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if !matches!(
+        original_error
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
+    ) {
+        return Err(original_error);
     }
+
+    let Some(roots) = roots.as_ref() else {
+        return Err(original_error);
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let name = ServerName::try_from(server_name.to_owned())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid server name"))?;
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect(name, stream)
+            .await?;
+        let peer_certs = stream.get_ref().1.peer_certificates().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing peer certificates")
+        })?;
+        let intermediates = supplemental_intermediates(certificate_chain, peer_certs)?;
+        let mut augmented_chain = certificate_chain.to_vec();
+        augmented_chain.extend(intermediates);
+        verify_server_certificate_chain_with_roots(&augmented_chain, server_name, Some(roots))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(original_error),
+    }
+}
+
+#[cfg(feature = "tokio")]
+fn supplemental_intermediates(
+    original_chain: &[Vec<u8>],
+    peer_certs: &[CertificateDer<'_>],
+) -> io::Result<Vec<Vec<u8>>> {
+    const MAX_CERTIFICATES: usize = 9;
+    const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
+    const MAX_CHAIN_BYTES: usize = 256 * 1024;
+
+    if peer_certs.len() < 2
+        || peer_certs.len() > MAX_CERTIFICATES
+        || original_chain.first().map(Vec::as_slice) != peer_certs.first().map(|cert| cert.as_ref())
+        || peer_certs
+            .iter()
+            .any(|cert| cert.len() > MAX_CERTIFICATE_BYTES)
+        || peer_certs.iter().map(|cert| cert.len()).sum::<usize>() > MAX_CHAIN_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid supplemental certificate chain",
+        ));
+    }
+    Ok(peer_certs[1..].iter().map(|cert| cert.to_vec()).collect())
 }
 
 #[cfg(feature = "tokio")]
@@ -227,161 +284,9 @@ fn verify_server_certificate_chain_with_roots(
         UnixTime::now(),
         supported_algs,
     )
-    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     verify_server_name(&parsed, &server_name)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
-}
-
-#[cfg(feature = "tokio")]
-async fn augment_certificate_chain_via_aia(
-    certificate_chain: &[Vec<u8>],
-    server_name: &str,
-    roots: Option<&RootCertStore>,
-) -> io::Result<Vec<Vec<u8>>> {
-    if let Some(cached) = cached_augmented_chain(certificate_chain) {
-        return Ok(cached);
-    }
-
-    let mut augmented = certificate_chain.to_vec();
-    let mut seen_urls = HashSet::new();
-    let mut seen_certs = HashSet::new();
-    for cert in &augmented {
-        seen_certs.insert(hex::encode(cert));
-    }
-
-    for _ in 0..4 {
-        let mut fetched_any = false;
-        let snapshot = augmented.clone();
-        for cert_der in snapshot {
-            for url in ca_issuer_urls(&cert_der)? {
-                if !seen_urls.insert(url.clone()) {
-                    continue;
-                }
-                let issuer_der = fetch_issuer_certificate(&url).await?;
-                let fingerprint = hex::encode(&issuer_der);
-                if seen_certs.insert(fingerprint) {
-                    augmented.push(issuer_der);
-                    fetched_any = true;
-                    match verify_server_certificate_chain_with_roots(&augmented, server_name, roots)
-                    {
-                        Ok(()) => {
-                            cache_augmented_chain(certificate_chain, &augmented);
-                            return Ok(augmented);
-                        }
-                        Err(err) if err.to_string().contains("UnknownIssuer") => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-        }
-        if !fetched_any {
-            break;
-        }
-    }
-
-    Ok(augmented)
-}
-
-#[cfg(feature = "tokio")]
-fn chain_cache() -> &'static Mutex<HashMap<String, Vec<Vec<u8>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Vec<u8>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(feature = "tokio")]
-fn cached_augmented_chain(certificate_chain: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
-    let leaf = certificate_chain.first()?;
-    let key = hex::encode(leaf);
-    chain_cache().lock().ok()?.get(&key).cloned()
-}
-
-#[cfg(feature = "tokio")]
-fn cache_augmented_chain(original_chain: &[Vec<u8>], augmented_chain: &[Vec<u8>]) {
-    let Some(leaf) = original_chain.first() else {
-        return;
-    };
-    let key = hex::encode(leaf);
-    if let Ok(mut cache) = chain_cache().lock() {
-        cache.insert(key, augmented_chain.to_vec());
-    }
-}
-
-#[cfg(feature = "tokio")]
-fn ca_issuer_urls(cert_der: &[u8]) -> io::Result<Vec<String>> {
-    let cert = Certificate::from_der(cert_der)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    let Some(extensions) = cert.tbs_certificate().extensions() else {
-        return Ok(Vec::new());
-    };
-
-    let mut urls = Vec::new();
-    for ext in extensions.iter() {
-        let Ok(access) = AuthorityInfoAccessSyntax::from_der(ext.extn_value.as_bytes()) else {
-            continue;
-        };
-        for description in access.0 {
-            if description.access_method.to_string() != "1.3.6.1.5.5.7.48.2" {
-                continue;
-            }
-            if let GeneralName::UniformResourceIdentifier(uri) = description.access_location {
-                urls.push(ia5_string_to_owned(&uri));
-            }
-        }
-    }
-    Ok(urls)
-}
-
-#[cfg(feature = "tokio")]
-fn ia5_string_to_owned(uri: &Ia5String) -> String {
-    uri.as_str().to_owned()
-}
-
-#[cfg(feature = "tokio")]
-async fn fetch_issuer_certificate(url: &str) -> io::Result<Vec<u8>> {
-    if let Some(cached) = cached_issuer_certificate(url) {
-        return Ok(cached);
-    }
-
-    let response = issuer_http_client().get(url).send().await.map_err(|err| {
-        io::Error::other(format!("failed to fetch issuer certificate {url}: {err}"))
-    })?;
-    let response = response.error_for_status().map_err(|err| {
-        io::Error::other(format!(
-            "issuer certificate request failed for {url}: {err}"
-        ))
-    })?;
-    let body = response.bytes().await.map_err(|err| {
-        io::Error::other(format!(
-            "failed to read issuer certificate response {url}: {err}"
-        ))
-    })?;
-    let cert = body.to_vec();
-    cache_issuer_certificate(url, &cert);
-    Ok(cert)
-}
-
-#[cfg(feature = "tokio")]
-fn issuer_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
-}
-
-#[cfg(feature = "tokio")]
-fn issuer_cert_cache() -> &'static Mutex<HashMap<String, Vec<u8>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(feature = "tokio")]
-fn cached_issuer_certificate(url: &str) -> Option<Vec<u8>> {
-    issuer_cert_cache().lock().ok()?.get(url).cloned()
-}
-
-#[cfg(feature = "tokio")]
-fn cache_issuer_certificate(url: &str, cert: &[u8]) {
-    if let Ok(mut cache) = issuer_cert_cache().lock() {
-        cache.insert(url.to_string(), cert.to_vec());
-    }
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 pub fn build_client_hello_record(config: &ClientHelloConfig) -> Vec<u8> {
@@ -469,6 +374,8 @@ pub struct TunnelConnection {
     pub master_secret: [u8; 48],
 }
 
+/// 证书验证需要 Tokio runtime 启用 time driver（`enable_time` 或 `enable_all`）。
+/// 未启用时，证书补链会触发 panic。
 #[cfg(feature = "tokio")]
 pub async fn connect_and_read_server_hello_for_server(
     addr: SocketAddr,
@@ -484,7 +391,9 @@ pub async fn connect_and_read_server_hello_for_server(
     stream.write_all(&hello).await?;
 
     let (_flight_record, server_flight) = read_server_flight(&mut stream).await?;
-    verify_server_certificate_chain(&server_flight.certificate_chain, server_name, policy).await?;
+    validate_server_hello(&server_flight.server_hello, config)?;
+    verify_server_certificate_chain(addr, &server_flight.certificate_chain, server_name, policy)
+        .await?;
     let server_session_id = server_flight.server_hello.session_id;
     let derived_token = derive_easyconnect_token(&server_session_id, twfid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid token shape"))?;
@@ -495,6 +404,8 @@ pub async fn connect_and_read_server_hello_for_server(
     })
 }
 
+/// 证书验证需要 Tokio runtime 启用 time driver（`enable_time` 或 `enable_all`）。
+/// 未启用时，证书补链会触发 panic。
 #[cfg(feature = "tokio")]
 pub async fn bootstrap_easyconnect_token_for_server(
     addr: SocketAddr,
@@ -535,6 +446,8 @@ pub async fn connect_and_read_server_flight(
     Ok(flight)
 }
 
+/// 证书验证需要 Tokio runtime 启用 time driver（`enable_time` 或 `enable_all`）。
+/// 未启用时，证书补链会触发 panic。
 #[cfg(feature = "tokio")]
 pub async fn connect_tunnel_for_server(
     addr: SocketAddr,
@@ -549,6 +462,7 @@ pub async fn connect_tunnel_for_server(
     stream.write_all(&client_hello_record).await?;
 
     let (server_flight_record, server_flight) = read_server_flight(&mut stream).await?;
+    validate_server_hello(&server_flight.server_hello, config)?;
     let cert = server_flight.certificate_chain.first().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -560,10 +474,16 @@ pub async fn connect_tunnel_for_server(
             ),
         )
     })?;
-    verify_server_certificate_chain(&server_flight.certificate_chain, server_name, policy).await?;
+    verify_server_certificate_chain(addr, &server_flight.certificate_chain, server_name, policy)
+        .await?;
     let public_key_der = server_public_key_der(cert)?;
 
-    let premaster = build_premaster_secret([0x33; 46]);
+    use rsa::rand_core::RngCore;
+    let mut random_tail = [0_u8; 46];
+    rsa::rand_core::OsRng
+        .try_fill_bytes(&mut random_tail)
+        .map_err(|err| io::Error::other(format!("failed to generate premaster secret: {err}")))?;
+    let premaster = build_premaster_secret(random_tail);
     let client_key_exchange = build_client_key_exchange(&public_key_der, &premaster)?;
     let client_key_exchange_record = record_with_payload(22, &client_key_exchange);
     stream.write_all(&client_key_exchange_record).await?;
@@ -612,9 +532,25 @@ pub async fn connect_tunnel_for_server(
     }
 
     transcript.extend_from_slice(&client_finished);
-    let server_finished_record = read_record(&mut stream).await?;
     let mut decryptor = Rc4Sha1Decryptor::new(server_mac, server_key);
-    let server_finished_plain = decryptor.decrypt(22, record_payload(&server_finished_record))?;
+    let mut server_finished_plain = Vec::new();
+    while server_finished_plain.len() < 16 {
+        let record = read_record(&mut stream).await?;
+        if record[0] != 22 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected server finished",
+            ));
+        }
+        let fragment = decryptor.decrypt(22, record_payload(&record))?;
+        if fragment.is_empty() || server_finished_plain.len() + fragment.len() > 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid server finished length",
+            ));
+        }
+        server_finished_plain.extend_from_slice(&fragment);
+    }
     let server_verify = derive_finished_verify_data(&master_secret, false, &transcript);
     if server_finished_plain != build_finished_handshake(server_verify) {
         return Err(io::Error::new(
@@ -632,6 +568,8 @@ pub async fn connect_tunnel_for_server(
     })
 }
 
+/// 证书验证需要 Tokio runtime 启用 time driver（`enable_time` 或 `enable_all`）。
+/// 未启用时，证书补链会触发 panic。
 #[cfg(feature = "tokio")]
 pub async fn connect_easyconnect_tunnel_for_server(
     addr: SocketAddr,
@@ -639,7 +577,7 @@ pub async fn connect_easyconnect_tunnel_for_server(
     cipher_suite: u16,
     policy: &ServerCertPolicy,
 ) -> io::Result<TunnelConnection> {
-    let hello = easyconnect_client_hello(cipher_suite);
+    let hello = easyconnect_client_hello(cipher_suite).with_compression_methods(vec![0]);
     connect_tunnel_for_server(addr, &hello, server_name, policy).await
 }
 
@@ -675,6 +613,12 @@ async fn read_record(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> 
     let mut header = [0_u8; 5];
     stream.read_exact(&mut header).await?;
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if len > 16_384 + 2_048 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid TLS record",
+        ));
+    }
     let mut body = vec![0_u8; len];
     stream.read_exact(&mut body).await?;
     Ok([header.to_vec(), body].concat())
@@ -685,7 +629,7 @@ async fn read_server_flight(
     stream: &mut tokio::net::TcpStream,
 ) -> io::Result<(Vec<u8>, ServerFlight)> {
     let mut combined = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..64 {
         let record = read_record(stream).await?;
         let content_type = record[0];
         if content_type != 22 {
@@ -694,8 +638,13 @@ async fn read_server_flight(
                 format!("unexpected record type {content_type}"),
             ));
         }
-        combined.extend_from_slice(&record[..5]);
-        combined.extend_from_slice(&record[5..]);
+        if record.len() == 5 || combined.len() + record.len() > 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid server flight size",
+            ));
+        }
+        combined.extend_from_slice(&record);
 
         if let Some(flight) = parse_server_flight_records(&combined)
             && !flight.certificate_chain.is_empty()
@@ -712,46 +661,50 @@ async fn read_server_flight(
 }
 
 #[cfg(feature = "tokio")]
+fn validate_server_hello(hello: &ParsedServerHello, config: &ClientHelloConfig) -> io::Result<()> {
+    if hello.cipher_suite != config.cipher_suite
+        || !config
+            .compression_methods
+            .contains(&hello.compression_method)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "server selected an unoffered cipher suite or compression method",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tokio")]
 fn parse_server_flight_records(records: &[u8]) -> Option<ServerFlight> {
-    let mut idx = 0;
+    let payload = handshake_messages(records);
     let mut server_hello = None;
     let mut certificate_chain = Vec::new();
     let mut server_hello_done = false;
     let mut handshake_types = Vec::new();
+    let mut hs = 0;
+    while hs < payload.len() {
+        let header = payload.get(hs..hs + 4)?;
+        let handshake_type = header[0];
+        let length = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        hs += 4;
+        let body = payload.get(hs..hs + length)?;
+        hs += length;
+        handshake_types.push(handshake_type);
 
-    while idx + 5 <= records.len() {
-        let content_type = records[idx];
-        let len = u16::from_be_bytes([records[idx + 3], records[idx + 4]]) as usize;
-        let start = idx + 5;
-        let end = start + len;
-        let payload = records.get(start..end)?;
-        idx = end;
-
-        if content_type != 22 {
-            continue;
-        }
-
-        let mut hs = 0;
-        while hs + 4 <= payload.len() {
-            let handshake_type = payload[hs];
-            let length =
-                u32::from_be_bytes([0, payload[hs + 1], payload[hs + 2], payload[hs + 3]]) as usize;
-            hs += 4;
-            let body = payload.get(hs..hs + length)?;
-            hs += length;
-            handshake_types.push(handshake_type);
-
-            match handshake_type {
-                2 => server_hello = Some(parse_server_hello_body(body)?),
-                11 => certificate_chain = parse_certificate_body(body)?,
-                14 => {
-                    if !body.is_empty() {
-                        return None;
-                    }
-                    server_hello_done = true;
-                }
-                _ => {}
+        match handshake_type {
+            2 if server_hello.is_none() && handshake_types.len() == 1 => {
+                server_hello = Some(parse_server_hello_body(body)?);
             }
+            11 if server_hello.is_some() && certificate_chain.is_empty() && !server_hello_done => {
+                certificate_chain = parse_certificate_body(body)?;
+            }
+            14 if !certificate_chain.is_empty() && !server_hello_done && body.is_empty() => {
+                server_hello_done = true;
+            }
+            2 | 11 | 14 => return None,
+            _ if !server_hello_done => {}
+            _ => return None,
         }
     }
 
@@ -958,10 +911,17 @@ fn parse_certificate_body(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     let total_len = u32::from_be_bytes([0, body[0], body[1], body[2]]) as usize;
     let mut idx = 3;
     let end = idx + total_len;
+    if end != body.len() {
+        return None;
+    }
     let mut certs = Vec::new();
-    while idx + 3 <= end && idx + 3 <= body.len() {
-        let cert_len = u32::from_be_bytes([0, body[idx], body[idx + 1], body[idx + 2]]) as usize;
+    while idx < end {
+        let header = body.get(idx..idx + 3)?;
+        let cert_len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
         idx += 3;
+        if cert_len == 0 {
+            return None;
+        }
         certs.push(body.get(idx..idx + cert_len)?.to_vec());
         idx += cert_len;
     }
@@ -1270,8 +1230,97 @@ mod tests {
 
     use super::{
         build_root_store_with_supplemental_native_roots, root_store_from_der_certs,
+        supplemental_intermediates, verify_server_certificate_chain,
         verify_server_certificate_chain_with_roots,
     };
+
+    #[tokio::test]
+    async fn unknown_issuer_attempts_modern_handshake_and_preserves_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chain = vec![super::legacy_tls::server_certificate_der()];
+        let policy = super::ServerCertPolicy::VerifyWithCustomRoots(vec![
+            super::legacy_tls::alternate_root_certificate_der(),
+        ]);
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0_u8; 5];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header)
+                .await
+                .unwrap();
+            assert_eq!(header[0], 22);
+        };
+        let client = verify_server_certificate_chain(addr, &chain, "localhost", &policy);
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        let err = result.unwrap_err();
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|err| err.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn name_mismatch_and_insecure_policy_do_not_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chain = vec![super::legacy_tls::server_certificate_der()];
+        let policy = super::ServerCertPolicy::VerifyWithCustomRoots(vec![
+            super::legacy_tls::root_certificate_der(),
+        ]);
+        assert!(
+            verify_server_certificate_chain(addr, &chain, "wrong.example", &policy)
+                .await
+                .is_err()
+        );
+        verify_server_certificate_chain(
+            addr,
+            &[],
+            "localhost",
+            &super::ServerCertPolicy::InsecureSkipVerify,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn supplemental_chain_requires_matching_leaf_and_bounded_certificates() {
+        let original = vec![vec![1, 2]];
+        let peer = vec![
+            CertificateDer::from(vec![1, 2]),
+            CertificateDer::from(vec![3]),
+        ];
+        assert_eq!(
+            supplemental_intermediates(&original, &peer).unwrap(),
+            vec![vec![3]]
+        );
+        assert!(supplemental_intermediates(&[vec![9]], &peer).is_err());
+        assert!(supplemental_intermediates(&original, &peer[..1]).is_err());
+
+        let mut too_many = peer.clone();
+        too_many.extend((0..8).map(|_| CertificateDer::from(vec![4])));
+        assert!(supplemental_intermediates(&original, &too_many).is_err());
+        let oversized = vec![
+            CertificateDer::from(vec![1, 2]),
+            CertificateDer::from(vec![0; 64 * 1024 + 1]),
+        ];
+        assert!(supplemental_intermediates(&original, &oversized).is_err());
+        let too_large = std::iter::once(CertificateDer::from(vec![1, 2]))
+            .chain((0..4).map(|_| CertificateDer::from(vec![0; 64 * 1024])))
+            .collect::<Vec<_>>();
+        assert!(supplemental_intermediates(&original, &too_large).is_err());
+    }
 
     #[test]
     fn default_root_store_supplements_non_empty_incomplete_native_roots() {
@@ -1296,7 +1345,13 @@ mod tests {
             Some(&native_roots),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("UnknownIssuer"));
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|err| err.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
 
         let merged_roots = build_root_store_with_supplemental_native_roots(
             mozilla_roots,

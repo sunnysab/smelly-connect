@@ -8,12 +8,20 @@ fn apply_server_cert_policy(
     match server_cert_policy {
         ServerCertPolicy::Verify => {}
         ServerCertPolicy::VerifyWithCustomRoots(custom_roots) => {
-            for cert_der in custom_roots {
-                let cert = reqwest::Certificate::from_der(cert_der).map_err(|err| {
-                    Error::ControlPlane(ControlPlaneError::AuthFlowFailed(err.to_string()))
-                })?;
-                builder = builder.add_root_certificate(cert);
+            if custom_roots.is_empty() {
+                return Err(Error::ControlPlane(ControlPlaneError::AuthFlowFailed(
+                    "custom root store is empty or invalid".to_string(),
+                )));
             }
+            let certs = custom_roots
+                .iter()
+                .map(|cert_der| {
+                    reqwest::Certificate::from_der(cert_der).map_err(|err| {
+                        Error::ControlPlane(ControlPlaneError::AuthFlowFailed(err.to_string()))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            builder = builder.tls_certs_only(certs);
         }
         ServerCertPolicy::InsecureSkipVerify => {
             builder = builder
