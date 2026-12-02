@@ -17,15 +17,13 @@ default_keepalive_host = "jwxt.sit.edu.cn"
 
 [pool]
 # Number of accounts to connect immediately during startup.
-prewarm = 2
+min_pool_size = 2
 # Legacy fallback timeout. Used only when the split timeout fields below are absent.
 connect_timeout_secs = 20
 # Timeout for establishing or recovering one VPN session.
 session_connect_timeout_secs = 7
 # Probe interval used for pool health checks.
 healthcheck_interval_secs = 60
-# Current implementation supports round_robin only.
-selection = "round_robin"
 # Exponential backoff start for failed nodes.
 backoff_base_secs = 30
 # Exponential backoff cap.

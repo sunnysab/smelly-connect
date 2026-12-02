@@ -13,14 +13,14 @@ Rust 实现的 EasyConnect VPN 客户端。
 │  (Session / TransportStack /     │
 │   netstack smoltcp)              │
 ├─────────────────────────────────┤
-│          smelly-tls              │  ← TLS 1.1 最小实现 (RC4-SHA / AES-128-SHA)
+│          smelly-tls              │  ← TLS 1.1 隧道 (RC4-SHA / null compression)
 │   (EasyConnect 旧式隧道)         │
 └─────────────────────────────────┘
 ```
 
 - **smelly-connect** — 控制面认证、资源解析、会话管理、基于 smoltcp 的用户态 TCP/IP 栈、HTTP/SOCKS5 代理库。
 - **smelly-connect-cli** — CLI 工具，支持前台 `proxy` 服务、`test` 诊断、`inspect` / `status` / `routes` 查询，可选管理 API。
-- **smelly-tls** — 面向 EasyConnect 旧协议的 TLS 1.1 客户端，用于数据面隧道握手与加解密。
+- **smelly-tls** — 面向 EasyConnect 旧协议的 TLS 1.1 客户端，用于数据面隧道握手与加解密。完整数据隧道仅支持 RC4-SHA 和 null compression；token 引导阶段还可协商 AES-128-SHA。
 
 主库版本：`smelly-connect v0.6.1`
 
@@ -48,6 +48,9 @@ cargo build -p smelly-connect-cli --release --features management-api
 [vpn]
 server = "vpn1.sit.edu.cn"
 
+[pool]
+min_pool_size = 1
+
 [[accounts]]
 name = "my-account"
 username = "your_username"
@@ -56,6 +59,10 @@ password = "your_password"
 [proxy.http]
 enabled = true
 listen = "127.0.0.1:8080"
+
+[proxy.socks5]
+enabled = false
+listen = "127.0.0.1:1080"
 ```
 
 启动代理：
@@ -82,12 +89,14 @@ curl -x http://127.0.0.1:8080 https://jwxt.sit.edu.cn -I
 | `ca_cert` | string | — | 自定义 CA 证书路径（PEM 或 DER 格式） |
 | `insecure_skip_verify` | bool | `false` | 跳过服务端证书验证 |
 
+旧式 TLS 握手漏发中间证书时，客户端可从同一网关、同一 IP 和端口的已验证现代 TLS 握手补齐中间证书，并使用原有 CA 信任范围重新验证旧式证书链和主机名。客户端不会采信未验证的证书，也不会请求证书中提供的外部地址。仍建议管理员配置旧式 TLS 返回完整证书链。
+
 ### `[pool]`
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `min_pool_size` | u64 | `1` | 启动时预建联数 |
-| `connect_timeout_secs` | u64 | `20` | 回退超时（被下面两个细粒度超时覆盖） |
+| `connect_timeout_secs` | u64 | `20` | 回退超时（被会话和上游 TCP 建联的细粒度超时覆盖） |
 | `session_connect_timeout_secs` | u64 | `connect_timeout_secs` | 单会话建联超时 |
 | `healthcheck_interval_secs` | u64 | `60` | 健康检查间隔 |
 | `backoff_base_secs` | u64 | `30` | 摘除后首次恢复等待 |
@@ -273,6 +282,26 @@ docker run --rm \
   smelly-connect-cli:latest
 ```
 
+容器内的监听地址与宿主机端口映射分别配置。使用上面的 `docker run` 或 Compose 时，需要将挂载配置中要使用的服务监听在容器的 `0.0.0.0`，例如：
+
+```toml
+[proxy.http]
+enabled = true
+listen = "0.0.0.0:8080"
+
+[proxy.socks5]
+enabled = true
+listen = "0.0.0.0:1080"
+
+[management]
+enabled = false
+listen = "0.0.0.0:9090"
+```
+
+容器内监听 `127.0.0.1` 时，宿主机端口映射无法访问该服务。示例和 Compose 的端口仅绑定宿主机 IPv4 回环地址；容器内的 `0.0.0.0` 监听仍可能被同一 Docker 网络中的其他容器访问。管理 API 默认关闭，只有需要时才启用；它没有认证，应限制 Docker 网络的访问范围。
+
+上面的 `docker run` 示例只发布 TCP 端口。SOCKS5 UDP ASSOCIATE 使用动态 UDP 端口，在常规桥接网络下，此示例不保证 UDP 转发可用。
+
 镜像入口会先以 root 读取挂载的配置文件，再复制到容器内仅 `vpn:vpn` 可读的位置，然后以 `vpn:vpn` 启动主进程。因此宿主机上的 `config.toml` 即使保持 `0600` 也可以直接挂载使用。
 
 也支持 `docker compose`：见 [`docker-compose.yml`](docker-compose.yml)。
@@ -290,6 +319,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now smelly-connect-cli
 ```
 
 ICMP keepalive 走 smoltcp 用户态栈 + EasyConnect 隧道，不依赖宿主机 raw socket；默认 systemd service 无需额外 capabilities。
+
+## 稳定性脚本
+
+`scripts/vpn_stability.py` 的 `--max-time`（或 `MAX_TIME`）限制每次请求的总耗时，包括连接和响应读取；`--connect-timeout`（或 `CONNECT_TIMEOUT`）单独限制连接耗时。保活请求也受总耗时限制。
+
+`health.tsv` 的 `status` 表示 HTTP 可达性：请求完成且收到任何 HTTP 状态码均为 `ok`，请求异常或超时为 `fail`；该状态不表示业务健康。
 
 ## 代码导航
 
