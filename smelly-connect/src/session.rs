@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
@@ -96,6 +100,51 @@ pub fn normalize_override_domain(value: &str) -> String {
 #[derive(Clone)]
 pub struct EasyConnectSession {
     inner: Arc<SessionInner>,
+}
+
+struct SessionStream {
+    stream: VpnStream,
+    _session: Arc<SessionInner>,
+}
+
+impl AsyncRead for SessionStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SessionStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
 }
 
 impl EasyConnectSession {
@@ -223,7 +272,10 @@ impl EasyConnectSession {
                             total_elapsed_ms = elapsed_ms(started),
                             "session tcp connect established"
                         );
-                        Ok(stream)
+                        Ok(VpnStream::new(SessionStream {
+                            stream,
+                            _session: Arc::clone(&self.inner),
+                        }))
                     }
                     Err(err) => {
                         let mapped = Error::Transport(TransportError::from_io(err));
@@ -370,6 +422,7 @@ impl EasyConnectSession {
         self.plan_route(target, RouteProtocol::Tcp).await
     }
 
+    /// 规划 UDP 出口；`Direct` 需要调用方使用自己的直连 socket。
     pub async fn plan_udp_send<T>(&self, target: T) -> Result<RoutePlan, Error>
     where
         T: Into<TargetAddr>,
@@ -507,6 +560,7 @@ impl EasyConnectSession {
 }
 
 impl SessionUdpSocket {
+    /// 仅通过 VPN 发送；非资源目标即使允许直连，也会返回路由拒绝。
     pub async fn send_to<T>(&self, data: &[u8], target: T) -> Result<usize, Error>
     where
         T: Into<TargetAddr>,
@@ -586,5 +640,37 @@ impl From<String> for IcmpKeepAliveTarget {
 impl From<&str> for IcmpKeepAliveTarget {
     fn from(value: &str) -> Self {
         value.to_string().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vpn_stream_keeps_session_alive() {
+        let marker = Arc::new(());
+        let weak = Arc::downgrade(&marker);
+        let transport = TransportStack::new(move |_| {
+            let marker = Arc::clone(&marker);
+            async move {
+                let _marker = marker;
+                let (stream, _) = tokio::io::duplex(16);
+                Ok(VpnStream::new(stream))
+            }
+        });
+        let session = EasyConnectSession::new(
+            Ipv4Addr::LOCALHOST,
+            ResourceSet::default(),
+            SessionResolver::new(HashMap::new(), None, HashMap::new()),
+            transport,
+        )
+        .with_allow_all_routes(true);
+
+        let stream = session.connect_tcp(("192.0.2.1", 80_u16)).await.unwrap();
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        drop(stream);
+        assert!(weak.upgrade().is_none());
     }
 }

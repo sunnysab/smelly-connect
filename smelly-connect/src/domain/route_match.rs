@@ -36,12 +36,37 @@ fn route_protocol_matches(request: RouteProtocol, rule: RouteProtocol) -> bool {
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
-    if domain.starts_with('.') {
-        host.ends_with(domain)
+    let host = host.strip_suffix('.').unwrap_or(host).as_bytes();
+    let domain = domain.strip_suffix('.').unwrap_or(domain).as_bytes();
+    if host.is_empty() || domain.is_empty() || domain == b"." {
+        return false;
+    }
+
+    let Some(start) = host.len().checked_sub(domain.len()) else {
+        return false;
+    };
+    if !host[start..].eq_ignore_ascii_case(domain) {
+        return false;
+    }
+
+    if domain[0] == b'.' {
+        start > 0
     } else {
-        host == domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
+        start == 0 || host[start - 1] == b'.'
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::domain_matches;
+
+    #[test]
+    fn matches_dns_names_case_insensitively_and_with_root_dot() {
+        assert!(domain_matches("WWW.Example.COM.", "example.com."));
+        assert!(domain_matches("WWW.Example.COM.", ".EXAMPLE.com."));
+        assert!(!domain_matches("example.com", ".example.com"));
+        assert!(!domain_matches("badexample.com", "example.com"));
+        assert!(!domain_matches("example.com..", "example.com"));
+        assert!(!domain_matches("host", "."));
     }
 }

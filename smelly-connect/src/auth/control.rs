@@ -1,8 +1,8 @@
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 
 use smelly_tls::{ServerCertPolicy, TunnelConnection};
-use tokio::sync::mpsc;
-use tracing::debug;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
 
 use crate::config::EasyConnectConfig;
 use crate::error::{Error, TunnelBootstrapError};
@@ -110,8 +110,8 @@ pub async fn request_ip_for_server(
     token: &crate::protocol::DerivedToken,
     legacy_cipher_hint: Option<&str>,
 ) -> Result<Ipv4Addr, Error> {
-    let addr = resolve_server_addr(server)?;
-    request_ip_via_tunnel(addr, token, legacy_cipher_hint).await
+    request_ip_for_server_with_policy(server, token, legacy_cipher_hint, ServerCertPolicy::Verify)
+        .await
 }
 
 /// Legacy: Open a recv data tunnel (TLS handshake + 0x06 message).
@@ -256,21 +256,63 @@ pub(crate) fn packet_device_from_tunnels(
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(1024);
 
+    let (stopped_tx, stopped_rx) = watch::channel(false);
+    let recv_stopped = stopped_tx.clone();
+    let mut recv_stop_rx = stopped_rx.clone();
     let vpn_tx = inbound_tx.clone();
     tokio::spawn(async move {
         let mut recv = recv;
-        while let Ok(packet) = recv.read_application_data().await {
+        loop {
+            let packet = tokio::select! {
+                result = recv.read_application_data() => match result {
+                    Ok(packet) => packet,
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        debug!("recv tunnel closed");
+                        return;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "recv tunnel failed");
+                        break;
+                    }
+                },
+                _ = recv_stop_rx.changed() => break,
+            };
             log_packet("vpn->stack", &packet);
-            let _ = vpn_tx.send(packet).await;
+            tokio::select! {
+                result = vpn_tx.send(packet) => {
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                _ = recv_stop_rx.changed() => break,
+            }
         }
+        let _ = recv_stopped.send(true);
     });
 
     tokio::spawn(async move {
         let mut send = send;
-        while let Some(packet) = outbound_rx.recv().await {
+        let mut send_stop_rx = stopped_rx;
+        loop {
+            let packet = tokio::select! {
+                packet = outbound_rx.recv() => match packet {
+                    Some(packet) => packet,
+                    None => break,
+                },
+                _ = send_stop_rx.changed() => break,
+            };
             log_packet("stack->vpn", &packet);
-            let _ = send.send_application_data(&packet).await;
+            tokio::select! {
+                result = send.send_application_data(&packet) => {
+                    if let Err(err) = result {
+                        warn!(error = %err, "send tunnel failed");
+                        break;
+                    }
+                }
+                _ = send_stop_rx.changed() => break,
+            }
         }
+        let _ = stopped_tx.send(true);
     });
 
     let device = PacketDevice::new(inbound_tx, outbound_tx);

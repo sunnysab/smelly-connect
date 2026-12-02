@@ -19,7 +19,7 @@ use smoltcp::time::{Duration as SmolDuration, Instant};
 use smoltcp::wire::{HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Cidr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 use tracing::{debug, warn};
 
@@ -36,7 +36,9 @@ const ICMP_KEEPALIVE_IDENT: u16 = 0x534d;
 const ICMP_PING_TIMEOUT_MILLIS: u64 = 5_000;
 const UDP_PACKET_CAPACITY: usize = 32;
 const UDP_BUFFER_SIZE: usize = 64 * 1024;
+const UDP_MAX_PAYLOAD_SIZE: usize = 65_507;
 const SOCKET_CHUNK_SIZE: usize = 16 * 1024;
+const OUTBOUND_PACKET_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 struct SmolStack {
@@ -46,6 +48,7 @@ struct SmolStack {
 #[derive(Clone)]
 struct NetstackActorHandle {
     commands: mpsc::UnboundedSender<NetstackCommand>,
+    shutdown_error: Arc<Mutex<Option<SharedIoError>>>,
 }
 
 struct NetstackActor {
@@ -55,11 +58,9 @@ struct NetstackActor {
     tcp_sockets: HashMap<SocketHandle, Arc<TcpSocketState>>,
     udp_sockets: HashMap<SocketHandle, Arc<UdpSocketState>>,
     pending_pings: HashMap<SocketHandle, PendingPing>,
-    /// Double buffer for outbound packets: smoltcp writes to `device.outbound`,
-    /// then `drive()` drains it into `pending_outbound`, and `flush_outbound()`
-    /// drains `pending_outbound` into the mpsc channel.  This decouples the
-    /// smoltcp poll cycle from backpressure on the outbound channel.
+    /// 待发送数据包受容量限制；设备满时暂停接收和生成数据包。
     pending_outbound: VecDeque<Vec<u8>>,
+    shutdown_error: Arc<Mutex<Option<SharedIoError>>>,
     local_ip: Ipv4Addr,
     next_port: u16,
     next_icmp_seq: u16,
@@ -69,11 +70,13 @@ enum NetstackCommand {
     TcpConnect {
         addr: SocketAddr,
         state: Arc<TcpSocketState>,
-        reply: oneshot::Sender<io::Result<SocketHandle>>,
+        actor: NetstackActorHandle,
+        reply: oneshot::Sender<io::Result<PendingConnectGuard>>,
     },
     UdpBind {
         state: Arc<UdpSocketState>,
-        reply: oneshot::Sender<io::Result<(SocketHandle, SocketAddr)>>,
+        actor: NetstackActorHandle,
+        reply: oneshot::Sender<io::Result<(PendingConnectGuard, SocketAddr)>>,
     },
     Ping {
         target: Ipv4Addr,
@@ -88,6 +91,7 @@ enum NetstackCommand {
         handle: SocketHandle,
         target: SocketAddrV4,
         data: Vec<u8>,
+        permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<io::Result<usize>>,
     },
     #[cfg(test)]
@@ -135,6 +139,7 @@ struct TcpSocketShared {
 
 struct UdpSocketState {
     shared: Mutex<UdpSocketShared>,
+    send_slots: Arc<Semaphore>,
 }
 
 struct UdpSocketShared {
@@ -148,6 +153,7 @@ struct UdpSocketShared {
 struct PendingUdpSend {
     data: Vec<u8>,
     target: SocketAddrV4,
+    _permit: OwnedSemaphorePermit,
     reply: oneshot::Sender<io::Result<usize>>,
 }
 
@@ -155,6 +161,7 @@ struct QueueDevice {
     caps: DeviceCapabilities,
     inbound: VecDeque<Vec<u8>>,
     outbound: VecDeque<Vec<u8>>,
+    outbound_limit: usize,
 }
 
 struct QueueRxToken {
@@ -181,6 +188,7 @@ struct SmolUdpSocket {
     state: Arc<UdpSocketState>,
     handle: SocketHandle,
     local_addr: SocketAddr,
+    recv_lock: tokio::sync::Mutex<()>,
 }
 
 #[cfg(test)]
@@ -253,6 +261,7 @@ impl SmolStack {
             .unwrap();
 
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let shutdown_error = Arc::new(Mutex::new(None));
         let actor = NetstackActor {
             device,
             iface,
@@ -261,6 +270,7 @@ impl SmolStack {
             udp_sockets: HashMap::new(),
             pending_pings: HashMap::new(),
             pending_outbound: VecDeque::new(),
+            shutdown_error: Arc::clone(&shutdown_error),
             local_ip,
             next_port: 10000,
             next_icmp_seq: 1,
@@ -275,6 +285,7 @@ impl SmolStack {
         Self {
             actor: NetstackActorHandle {
                 commands: commands_tx,
+                shutdown_error,
             },
         }
     }
@@ -289,14 +300,11 @@ impl SmolStack {
         self.actor.send(NetstackCommand::TcpConnect {
             addr,
             state: Arc::clone(&state),
+            actor: self.actor.clone(),
             reply: reply_tx,
         })?;
-        let handle = recv_actor_reply(reply_rx).await?;
-
-        let mut guard = PendingConnectGuard {
-            actor: self.actor.clone(),
-            handle: Some(handle),
-        };
+        let mut guard = self.actor.recv_reply(reply_rx).await?;
+        let handle = guard.handle.expect("socket guard has a handle");
         poll_fn(|cx| state.poll_connect(cx)).await?;
         guard.handle = None;
 
@@ -313,7 +321,7 @@ impl SmolStack {
             target,
             reply: reply_tx,
         })?;
-        recv_actor_reply(reply_rx).await
+        self.actor.recv_reply(reply_rx).await
     }
 
     async fn bind_udp(&self) -> io::Result<VpnUdpSocket> {
@@ -321,15 +329,18 @@ impl SmolStack {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.actor.send(NetstackCommand::UdpBind {
             state: Arc::clone(&state),
+            actor: self.actor.clone(),
             reply: reply_tx,
         })?;
-        let (handle, local_addr) = recv_actor_reply(reply_rx).await?;
+        let (mut guard, local_addr) = self.actor.recv_reply(reply_rx).await?;
+        let handle = guard.handle.take().expect("socket guard has a handle");
 
         Ok(VpnUdpSocket::new(SmolUdpSocket {
             actor: self.actor.clone(),
             state,
             handle,
             local_addr,
+            recv_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -354,7 +365,21 @@ impl NetstackActorHandle {
     fn send(&self, command: NetstackCommand) -> io::Result<()> {
         self.commands
             .send(command)
-            .map_err(|_| io::Error::other("netstack actor stopped"))
+            .map_err(|_| self.stopped_error())
+    }
+
+    fn stopped_error(&self) -> io::Error {
+        acquire_lock(&self.shutdown_error)
+            .as_ref()
+            .map(SharedIoError::to_io_error)
+            .unwrap_or_else(|| io::Error::other("netstack actor stopped"))
+    }
+
+    async fn recv_reply<T>(&self, reply: oneshot::Receiver<io::Result<T>>) -> io::Result<T> {
+        match reply.await {
+            Ok(result) => result,
+            Err(_) => Err(self.stopped_error()),
+        }
     }
 
     fn remove_socket(&self, handle: SocketHandle) {
@@ -397,6 +422,22 @@ impl NetstackActor {
             let delay = self.next_delay();
             let shutdown_error = tokio::select! {
                 biased;
+                _ = outbound_tx.closed() => Some(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "packet transport closed",
+                )),
+                permit = outbound_tx.reserve(), if !self.pending_outbound.is_empty() => {
+                    match permit {
+                        Ok(permit) => {
+                            permit.send(self.pending_outbound.pop_front().expect("pending packet"));
+                            None
+                        }
+                        Err(_) => Some(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "packet transport closed",
+                        )),
+                    }
+                }
                 maybe_command = async {
                     if commands_open {
                         commands_rx.recv().await
@@ -415,7 +456,7 @@ impl NetstackActor {
                         }
                     }
                 }
-                maybe_packet = inbound_rx.recv() => {
+                maybe_packet = inbound_rx.recv(), if self.pending_outbound.len() < OUTBOUND_PACKET_CAPACITY => {
                     match maybe_packet {
                         Some(packet) => {
                             self.device.push_inbound(packet);
@@ -448,11 +489,35 @@ impl NetstackActor {
 
     fn handle_command(&mut self, command: NetstackCommand) -> io::Result<()> {
         match command {
-            NetstackCommand::TcpConnect { addr, state, reply } => {
-                let _ = reply.send(self.start_tcp_connect(addr, state));
+            NetstackCommand::TcpConnect {
+                addr,
+                state,
+                actor,
+                reply,
+            } => {
+                let result =
+                    self.start_tcp_connect(addr, state)
+                        .map(|handle| PendingConnectGuard {
+                            actor,
+                            handle: Some(handle),
+                        });
+                let _ = reply.send(result);
             }
-            NetstackCommand::UdpBind { state, reply } => {
-                let _ = reply.send(self.start_udp_bind(state));
+            NetstackCommand::UdpBind {
+                state,
+                actor,
+                reply,
+            } => {
+                let result = self.start_udp_bind(state).map(|(handle, addr)| {
+                    (
+                        PendingConnectGuard {
+                            actor,
+                            handle: Some(handle),
+                        },
+                        addr,
+                    )
+                });
+                let _ = reply.send(result);
             }
             NetstackCommand::Ping { target, reply } => {
                 if let Err(err) = self.start_ping(target, reply) {
@@ -472,10 +537,11 @@ impl NetstackActor {
                 handle,
                 target,
                 data,
+                permit,
                 reply,
             } => {
                 if let Some(state) = self.udp_sockets.get(&handle).cloned() {
-                    state.enqueue_send(target, data, reply);
+                    state.enqueue_send(target, data, permit, reply);
                 } else {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -613,6 +679,8 @@ impl NetstackActor {
     }
 
     fn drive(&mut self) {
+        self.device.outbound_limit =
+            OUTBOUND_PACKET_CAPACITY.saturating_sub(self.pending_outbound.len());
         for _ in 0..16 {
             let outbound_before = self.device.outbound.len();
             let mut progressed = false;
@@ -726,7 +794,14 @@ impl NetstackActor {
     }
 
     fn next_delay(&mut self) -> Option<std::time::Duration> {
-        if !self.pending_outbound.is_empty() || self.has_pending_local_work() {
+        if self.pending_outbound.len() >= OUTBOUND_PACKET_CAPACITY {
+            return self
+                .pending_pings
+                .values()
+                .map(|ping| ping.deadline.saturating_duration_since(TokioInstant::now()))
+                .min();
+        }
+        if self.has_pending_local_work() {
             return Some(std::time::Duration::from_millis(1));
         }
 
@@ -764,10 +839,6 @@ impl NetstackActor {
                 Ok(()) => {}
                 Err(TrySendError::Full(packet)) => {
                     self.pending_outbound.push_front(packet);
-                    warn!(
-                        pending_outbound = self.pending_outbound.len(),
-                        "netstack outbound queue backed up"
-                    );
                     break;
                 }
                 Err(TrySendError::Closed(_packet)) => {
@@ -818,6 +889,7 @@ impl NetstackActor {
     }
 
     fn fail_all(&mut self, err: SharedIoError) {
+        *acquire_lock(&self.shutdown_error) = Some(err.clone());
         for state in self.tcp_sockets.values() {
             state.on_actor_stopped(err.clone());
         }
@@ -1056,6 +1128,7 @@ impl UdpSocketState {
                 error: None,
                 recv_waker: None,
             }),
+            send_slots: Arc::new(Semaphore::new(UDP_PACKET_CAPACITY)),
         }
     }
 
@@ -1091,6 +1164,7 @@ impl UdpSocketState {
         &self,
         target: SocketAddrV4,
         data: Vec<u8>,
+        permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<io::Result<usize>>,
     ) {
         let mut shared = acquire_lock(&self.shared);
@@ -1111,12 +1185,14 @@ impl UdpSocketState {
         shared.pending_sends.push_back(PendingUdpSend {
             data,
             target,
+            _permit: permit,
             reply,
         });
     }
 
     fn on_removed(&self) {
         let mut shared = acquire_lock(&self.shared);
+        self.send_slots.close();
         shared.closed = true;
         fail_udp_sends(
             &mut shared.pending_sends,
@@ -1128,6 +1204,7 @@ impl UdpSocketState {
 
     fn on_actor_stopped(&self, err: SharedIoError) {
         let mut shared = acquire_lock(&self.shared);
+        self.send_slots.close();
         shared.closed = true;
         if shared.error.is_none() {
             shared.error = Some(err.clone());
@@ -1148,6 +1225,7 @@ impl QueueDevice {
             caps,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
+            outbound_limit: OUTBOUND_PACKET_CAPACITY,
         }
     }
 
@@ -1171,6 +1249,9 @@ impl Device for QueueDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.outbound.len() >= self.outbound_limit {
+            return None;
+        }
         self.inbound.pop_front().map(|packet| {
             (
                 QueueRxToken { packet },
@@ -1182,6 +1263,9 @@ impl Device for QueueDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        if self.outbound.len() >= self.outbound_limit {
+            return None;
+        }
         Some(QueueTxToken {
             queue: &mut self.outbound,
         })
@@ -1296,14 +1380,25 @@ impl AsyncDatagramSocket for SmolUdpSocket {
                 SocketAddr::V6(_) => return Err(io::Error::other("ipv6 unsupported")),
             };
 
+            if data.len() > UDP_MAX_PAYLOAD_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "udp datagram too large",
+                ));
+            }
+            let permit = Arc::clone(&self.state.send_slots)
+                .acquire_owned()
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
             let (reply_tx, reply_rx) = oneshot::channel();
             self.actor.send(NetstackCommand::UdpSend {
                 handle: self.handle,
                 target,
                 data: data.to_vec(),
+                permit,
                 reply: reply_tx,
             })?;
-            recv_actor_reply(reply_rx).await
+            self.actor.recv_reply(reply_rx).await
         })
     }
 
@@ -1313,6 +1408,7 @@ impl AsyncDatagramSocket for SmolUdpSocket {
     ) -> Pin<Box<dyn std::future::Future<Output = io::Result<(usize, SocketAddr)>> + Send + 'a>>
     {
         Box::pin(async move {
+            let _guard = self.recv_lock.lock().await;
             let result = poll_fn(|cx| self.state.poll_recv_from(cx, buf)).await;
             if result.is_ok() {
                 self.actor.notify_read(self.handle);
@@ -1329,13 +1425,6 @@ impl AsyncDatagramSocket for SmolUdpSocket {
 impl Drop for SmolUdpSocket {
     fn drop(&mut self) {
         self.actor.remove_socket(self.handle);
-    }
-}
-
-async fn recv_actor_reply<T>(reply: oneshot::Receiver<io::Result<T>>) -> io::Result<T> {
-    match reply.await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::other("netstack actor stopped")),
     }
 }
 
@@ -1364,6 +1453,19 @@ fn sync_tcp_socket(socket: &mut tcp::Socket<'static>, state: &Arc<TcpSocketState
             wake_all_tcp(&mut shared);
             return true;
         }
+    }
+
+    if matches!(shared.connect_result, Some(Ok(())))
+        && socket.state() == tcp::State::Closed
+        && (!shared.close_sent || !shared.send_queue_empty || !shared.write_buffer.is_empty())
+        && shared.terminal_error.is_none()
+    {
+        shared.terminal_error = Some(SharedIoError::new(
+            io::ErrorKind::ConnectionReset,
+            "tcp connection closed before sending completed",
+        ));
+        wake_all_tcp(&mut shared);
+        return true;
     }
 
     while shared.read_buffer.len() < TCP_BUFFER_SIZE && socket.can_recv() {
@@ -1416,6 +1518,7 @@ fn sync_tcp_socket(socket: &mut tcp::Socket<'static>, state: &Arc<TcpSocketState
     if shared.close_requested
         && !shared.close_sent
         && shared.write_buffer.is_empty()
+        && socket.send_queue() == 0
         && socket.may_send()
     {
         socket.close();
@@ -1477,6 +1580,7 @@ fn sync_udp_socket(socket: &mut udp::Socket<'static>, state: &Arc<UdpSocketState
                         progressed = true;
                     }
                     Err(err) => {
+                        state.send_slots.close();
                         shared.error = Some(SharedIoError::other(err.to_string()));
                         fail_udp_sends(
                             &mut shared.pending_sends,
@@ -1489,6 +1593,7 @@ fn sync_udp_socket(socket: &mut udp::Socket<'static>, state: &Arc<UdpSocketState
                 }
             }
             Err(err) => {
+                state.send_slots.close();
                 shared.error = Some(SharedIoError::other(err.to_string()));
                 fail_udp_sends(
                     &mut shared.pending_sends,
@@ -1501,6 +1606,9 @@ fn sync_udp_socket(socket: &mut udp::Socket<'static>, state: &Arc<UdpSocketState
         }
     }
 
+    shared
+        .pending_sends
+        .retain(|pending| !pending.reply.is_closed());
     while socket.can_send() {
         let Some(pending) = shared.pending_sends.pop_front() else {
             break;
@@ -1519,6 +1627,7 @@ fn sync_udp_socket(socket: &mut udp::Socket<'static>, state: &Arc<UdpSocketState
     }
 
     if !socket.is_open() {
+        state.send_slots.close();
         shared.closed = true;
         fail_udp_sends(
             &mut shared.pending_sends,

@@ -24,16 +24,16 @@ impl SessionResolver {
     }
 
     pub async fn resolve_for_vpn(&self, host: &str) -> Result<IpAddr, ResolveError> {
-        if let Some(ip) = self.static_dns.get(host) {
-            return Ok(*ip);
+        if let Some(ip) = lookup_dns(&self.static_dns, host) {
+            return Ok(ip);
         }
         if let Some(remote_dns) = &self.remote_dns
-            && let Some(ip) = remote_dns.get(host)
+            && let Some(ip) = lookup_dns(remote_dns, host)
         {
-            return Ok(*ip);
+            return Ok(ip);
         }
-        if let Some(ip) = self.system_dns.get(host) {
-            return Ok(*ip);
+        if let Some(ip) = lookup_dns(&self.system_dns, host) {
+            return Ok(ip);
         }
 
         tokio::net::lookup_host((host, 0))
@@ -44,5 +44,29 @@ impl SessionResolver {
                 IpAddr::V6(_) => None,
             })
             .ok_or(ResolveError::NoRecordFound)
+    }
+}
+
+fn lookup_dns(records: &HashMap<String, IpAddr>, host: &str) -> Option<IpAddr> {
+    if let Some(ip) = records.get(host) {
+        return Some(*ip);
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    records.iter().find_map(|(name, ip)| {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        name.eq_ignore_ascii_case(host).then_some(*ip)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_records_match_case_and_root_dot() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let records = HashMap::from([("www.Example.com.".to_string(), ip)]);
+        assert_eq!(lookup_dns(&records, "WWW.example.COM"), Some(ip));
+        assert_eq!(lookup_dns(&records, "www.example.com.."), None);
     }
 }
