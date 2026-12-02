@@ -238,7 +238,7 @@ def percentile(values: list[float], p: int) -> float:
 def classify_error(exc: Exception) -> tuple[int, str]:
     message = str(exc).strip() or exc.__class__.__name__
     lowered = message.lower()
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return 28, f"timed out: {message}"
     if isinstance(exc, (httpx.ProxyError, httpx.ConnectError, httpx.NetworkError)):
         return 7, f"network error: {message}"
@@ -257,7 +257,7 @@ async def execute_request(
     ts_ms = now_ms()
     method = "HEAD" if settings.head_request else "GET"
     try:
-        response = await client.request(method, url)
+        response = await asyncio.wait_for(client.request(method, url), timeout=settings.max_time)
     except Exception as exc:
         exit_code, error = classify_error(exc)
         return RequestResult(
@@ -313,7 +313,7 @@ async def keepalive_loop(
         started = time.perf_counter()
         status = "ok"
         try:
-            await client.get(settings.keepalive_url)
+            await asyncio.wait_for(client.get(settings.keepalive_url), timeout=settings.max_time)
         except Exception:
             status = "fail"
         latency_ms = int((time.perf_counter() - started) * 1000)
