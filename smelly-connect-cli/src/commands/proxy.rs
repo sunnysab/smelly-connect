@@ -15,9 +15,22 @@ where
 {
     let mut config = config.clone();
     crate::config::apply_proxy_overrides(&mut config, command);
-    let pool = crate::pool::SessionPool::from_config_allow_empty(&config)
-        .await
-        .map_err(|err| CliError::Command(err.to_string()))?;
+    #[cfg(not(feature = "management-api"))]
+    if config.management.enabled {
+        return Err(CliError::Command(
+            "management api requested in config but this binary was built without the management-api feature"
+                .to_string(),
+        ));
+    }
+
+    tokio::pin!(shutdown);
+    let pool = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(()),
+        result = crate::pool::SessionPool::from_config_allow_empty(&config) => {
+            result.map_err(|err| CliError::Command(err.to_string()))?
+        }
+    };
     let stats = crate::runtime::RuntimeStats::default();
     let upstream_tcp_connect_timeout = config.upstream_tcp_connect_timeout();
     let udp_associate_idle_timeout = config.udp_associate_idle_timeout();
@@ -32,7 +45,6 @@ where
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::pin!(shutdown);
     let mut tasks = tokio::task::JoinSet::new();
     if config.proxy.http.enabled {
         let listen_http = config.proxy.http.listen.clone();
@@ -82,14 +94,6 @@ where
                 tracing::warn!(error = %err, "management listener failed, continuing without management API");
             }
         });
-    }
-
-    #[cfg(not(feature = "management-api"))]
-    if config.management.enabled {
-        return Err(CliError::Command(
-            "management api requested in config but this binary was built without the management-api feature"
-                .to_string(),
-        ));
     }
 
     if tasks.is_empty() {

@@ -194,6 +194,11 @@ impl SessionPool {
         cfg: &AppConfig,
         startup_mode: PoolStartupMode,
     ) -> Result<Self, PoolError> {
+        if cfg.pool.backoff_base_secs == 0 || cfg.pool.backoff_max_secs == 0 {
+            return Err(PoolError::new(
+                "pool backoff values must be greater than zero",
+            ));
+        }
         let server_cert_policy = cfg
             .server_cert_policy()
             .map_err(|err| PoolError::new(err.to_string()))?;
@@ -360,15 +365,20 @@ impl SessionPool {
         if let Some(node) = state.nodes.iter_mut().find(|node| {
             node.account.name == account_name && matches!(node.state, AccountState::Active(_))
         }) {
-            node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
-            node.backoff_until = Some(Instant::now() + node.backoff);
-            node.state = AccountState::Dead;
-            tracing::warn!(
-                account = %account_name,
-                backoff_secs = node.backoff.as_secs(),
-                "active session marked dead after proxy failure"
-            );
+            self.mark_node_dead(node);
         }
+    }
+
+    fn mark_node_dead(&self, node: &mut AccountNode) {
+        node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
+        node.backoff_until = Some(Instant::now() + node.backoff);
+        node.probe_in_flight = false;
+        node.state = AccountState::Dead;
+        tracing::warn!(
+            account = %node.account.name,
+            backoff_secs = node.backoff.as_secs(),
+            "active session marked dead after proxy failure"
+        );
     }
 
     fn spawn_background_maintenance_task(&self) {
@@ -549,33 +559,43 @@ impl SessionPool {
             };
 
             let pool = Arc::new(self.clone_with_refcount(false));
+            let mut shutdown = self.maintenance.subscribe();
             handles.push(tokio::spawn(async move {
-                pool.recover_account_session(&name, &account, &server).await;
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = pool.recover_account_session(&name, &account, &server) => {}
+                }
             }));
         }
 
         // Phase 3: health probe Active nodes (if keepalive_target is configured)
         if self.config.keepalive_target.is_some() {
-            let targets: Vec<(String, Session)> = {
+            let targets = {
                 let mut state = self.inner.lock().await;
                 let mut out = Vec::new();
                 for node in &mut state.nodes {
                     if node.probe_in_flight {
                         continue;
                     }
-                    if let Some(live) = match &node.state {
-                        AccountState::Active(session) => session.session().cloned(),
+                    if let Some((live, keepalive)) = match &node.state {
+                        AccountState::Active(session) => session
+                            .session()
+                            .zip(session._keepalive.as_ref())
+                            .map(|(live, keepalive)| (live.clone(), Arc::downgrade(keepalive))),
                         _ => None,
                     } {
                         node.probe_in_flight = true;
-                        out.push((node.account.name.clone(), live));
+                        out.push((node.account.name.clone(), live, keepalive));
                     }
                 }
                 out
             };
 
             if let Some(ref target) = self.config.keepalive_target {
-                for (name, session) in targets {
+                for (name, session, keepalive) in targets {
                     let pool = self.clone_with_refcount(false);
                     let target = target.clone();
                     tokio::spawn(async move {
@@ -584,13 +604,20 @@ impl SessionPool {
                             smelly_connect::session::IcmpKeepAliveTarget::from(target),
                         )
                         .await;
-                        if result.is_err() {
-                            pool.report_failure(&name).await;
-                        } else {
-                            let mut state = pool.inner.lock().await;
-                            if let Some(node) =
-                                state.nodes.iter_mut().find(|n| n.account.name == name)
-                            {
+                        let mut state = pool.inner.lock().await;
+                        if let Some(node) = state.nodes.iter_mut().find(|node| {
+                            node.account.name == name
+                                && matches!(&node.state, AccountState::Active(session)
+                                if session._keepalive.as_ref().is_some_and(|current| {
+                                    std::sync::Weak::ptr_eq(
+                                        &keepalive,
+                                        &Arc::downgrade(current),
+                                    )
+                                }))
+                        }) {
+                            if result.is_err() {
+                                pool.mark_node_dead(node);
+                            } else {
                                 node.probe_in_flight = false;
                             }
                         }
