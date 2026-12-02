@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use super::common::{
 };
 
 type ProxyBody = BoxBody<Bytes, io::Error>;
+type Tunnel = Pin<Box<dyn Future<Output = ()> + Send>>;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const DEFAULT_MAX_IN_FLIGHT_CONNECTIONS: usize = 1024;
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +49,6 @@ enum ResponseBodyKind {
 struct ParsedResponseHead {
     status_code: u16,
     body_kind: ResponseBodyKind,
-    can_reuse: bool,
     forwarded_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -226,6 +227,7 @@ async fn serve_http_with_limit(
         .map_err(|err| err.to_string())?;
     let local_addr = listener.local_addr().map_err(|err| err.to_string())?;
     let limiter = Arc::new(Semaphore::new(max_in_flight_connections));
+    let rejection_limiter = Arc::new(Semaphore::new(max_in_flight_connections.max(1)));
     let mut clients = JoinSet::new();
     let mut accept_retry_log_state = ListenerAcceptRetryLogState::default();
     let mut shutting_down = *shutdown.borrow();
@@ -246,7 +248,9 @@ async fn serve_http_with_limit(
                 }
             }
             result = clients.join_next(), if !clients.is_empty() => {
-                if let Some(Err(err)) = result {
+                if let Some(Err(err)) = result
+                    && !err.is_cancelled()
+                {
                     tracing::warn!(
                         protocol = tracing::field::display("http"),
                         error = %err,
@@ -279,9 +283,11 @@ async fn serve_http_with_limit(
                 let stats = stats.clone();
                 match permit {
                     Ok(permit) => {
+                        let shutdown = shutdown.clone();
                         clients.spawn(async move {
                             let _permit = permit;
-                            if let Err(err) = handle_live_client(stream, pool, stats, connect_timeout).await
+                            if let Err(err) =
+                                handle_live_client(stream, pool, stats, connect_timeout, shutdown).await
                             {
                                 tracing::warn!(
                                     protocol = tracing::field::display("http"),
@@ -293,9 +299,15 @@ async fn serve_http_with_limit(
                     }
                     Err(_) => {
                         stats.record_service_unavailable_over_capacity(ProxyProtocol::Http);
-                        clients.spawn(async move {
-                            let _ = reject_over_capacity_http(stream).await;
-                        });
+                        if let Ok(permit) = rejection_limiter.clone().try_acquire_owned() {
+                            clients.spawn(async move {
+                                let _permit = permit;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    reject_over_capacity_http(stream),
+                                ).await;
+                            });
+                        }
                     }
                 }
             }
@@ -327,30 +339,43 @@ async fn handle_live_client(
     pool: SessionPool,
     stats: RuntimeStats,
     connect_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let upstream_cache = Arc::new(tokio::sync::Mutex::new(
-        None::<CachedUpstream<smelly_connect::transport::VpnStream, CachedLiveUpstreamMetadata>>,
-    ));
+    let (tunnel_tx, mut tunnel_rx) = mpsc::unbounded_channel::<Tunnel>();
     let io = TokioIo::new(client);
-    hyper_server_http1::Builder::new()
+    let connection = hyper_server_http1::Builder::new()
         .half_close(true)
         .serve_connection(
             io,
             service_fn(move |request| {
                 let pool = pool.clone();
                 let stats = stats.clone();
-                let upstream_cache = Arc::clone(&upstream_cache);
+                let tunnel_tx = tunnel_tx.clone();
                 async move {
                     Ok::<_, Infallible>(
-                        handle_live_request(request, pool, stats, connect_timeout, upstream_cache)
-                            .await,
+                        handle_live_request(request, pool, stats, connect_timeout, tunnel_tx).await,
                     )
                 }
             }),
         )
-        .with_upgrades()
-        .await
-        .map_err(|err| err.to_string())
+        .with_upgrades();
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        result = &mut connection => result,
+        _ = async {
+            if !*shutdown.borrow() {
+                let _ = shutdown.changed().await;
+            }
+        } => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    }
+    .map_err(|err| err.to_string());
+    if let Ok(tunnel) = tunnel_rx.try_recv() {
+        tunnel.await;
+    }
+    result
 }
 
 async fn handle_live_request(
@@ -358,13 +383,7 @@ async fn handle_live_request(
     pool: SessionPool,
     stats: RuntimeStats,
     connect_timeout: Duration,
-    upstream_cache: Arc<
-        tokio::sync::Mutex<
-            Option<
-                CachedUpstream<smelly_connect::transport::VpnStream, CachedLiveUpstreamMetadata>,
-            >,
-        >,
-    >,
+    tunnel_tx: mpsc::UnboundedSender<Tunnel>,
 ) -> Response<ProxyBody> {
     let request_id = next_request_id();
     let pooled = match pool.acquire().await {
@@ -437,7 +456,7 @@ async fn handle_live_request(
         };
         stats.record_connect_success();
         let connection = stats.open_connection(ProxyProtocol::Http);
-        tokio::spawn(async move {
+        let tunnel: Tunnel = Box::pin(async move {
             let Ok(upgraded) = on_upgrade.await else {
                 tracing::warn!(request_id, target = %target, "http connect upgrade failed");
                 return;
@@ -468,6 +487,7 @@ async fn handle_live_request(
                 }
             }
         });
+        let _ = tunnel_tx.send(tunnel);
         return connect_established_response();
     }
 
@@ -476,137 +496,58 @@ async fn handle_live_request(
         Err(_) => return empty_response(StatusCode::BAD_REQUEST),
     };
 
-    let wants_keep_alive = client_requests_keep_alive(&request);
-    let upstream = take_cached_upstream(&upstream_cache, &host, port).await;
-    let upstream = match upstream {
-        Some(upstream) => {
-            let CachedUpstream {
-                stream,
-                metadata,
-                host: _,
-                port: _,
-            } = upstream;
-            log_request_accepted(
-                Some(request_id),
-                "http",
-                &target,
-                metadata.route_backend,
-                &metadata.account_name,
-            );
-            Ok((stream, metadata, true))
-        }
-        None => {
-            let route_plan = match plan_live_upstream_connect(&session, &host, port).await {
-                Ok(route_plan) => route_plan,
-                Err((err, _route_backend)) => {
-                    if !matches!(err, UpstreamConnectError::RouteRejected) {
-                        stats.record_connect_failure();
-                    }
-                    return gateway_error_response(&err);
-                }
-            };
-            let route_backend = route_plan.backend();
-            log_request_accepted(
-                Some(request_id),
-                "http",
-                &target,
-                route_backend,
-                &account_name,
-            );
-            let connect_started = Instant::now();
-            log_upstream_connect_start(
-                request_id,
-                "http",
-                route_backend,
-                route_account(route_backend, &account_name),
-                &target,
-                connect_timeout,
-            );
-            match connect_planned_live_upstream_with_timeout(
-                connect_timeout,
-                &session,
-                &host,
-                port,
-                route_plan,
-            )
-            .await
-            {
-                Ok((upstream, route_backend)) => {
-                    log_upstream_connect_success(request_id, "http", &target, connect_started);
-                    Ok((
-                        upstream,
-                        CachedLiveUpstreamMetadata {
-                            route_backend,
-                            account_name: account_name.clone(),
-                        },
-                        false,
-                    ))
-                }
-                Err((err, route_backend)) => {
-                    log_upstream_connect_failure(
-                        request_id,
-                        "http",
-                        &target,
-                        connect_started,
-                        &err,
-                    );
-                    Err((err, route_backend))
-                }
-            }
-        }
-    };
-    let (upstream, cache_metadata, reused_cached_upstream) = match upstream {
-        Ok(upstream) => upstream,
-        Err((err, _route_backend)) => {
+    let route_plan = match plan_live_upstream_connect(&session, &host, port).await {
+        Ok(route_plan) => route_plan,
+        Err((err, _)) => {
             if !matches!(err, UpstreamConnectError::RouteRejected) {
                 stats.record_connect_failure();
             }
             return gateway_error_response(&err);
         }
     };
-    if !reused_cached_upstream {
-        stats.record_connect_success();
-    }
+    let route_backend = route_plan.backend();
+    log_request_accepted(
+        Some(request_id),
+        "http",
+        &target,
+        route_backend,
+        &account_name,
+    );
+    let connect_started = Instant::now();
+    log_upstream_connect_start(
+        request_id,
+        "http",
+        route_backend,
+        route_account(route_backend, &account_name),
+        &target,
+        connect_timeout,
+    );
+    let upstream = match connect_planned_live_upstream_with_timeout(
+        connect_timeout,
+        &session,
+        &host,
+        port,
+        route_plan,
+    )
+    .await
+    {
+        Ok((upstream, _)) => {
+            log_upstream_connect_success(request_id, "http", &target, connect_started);
+            upstream
+        }
+        Err((err, _)) => {
+            log_upstream_connect_failure(request_id, "http", &target, connect_started, &err);
+            if !matches!(err, UpstreamConnectError::RouteRejected) {
+                stats.record_connect_failure();
+            }
+            return gateway_error_response(&err);
+        }
+    };
+    stats.record_connect_success();
     let connection = stats.open_connection(ProxyProtocol::Http);
-    if wants_keep_alive {
-        let (response, reusable, reuse_error) =
-            forward_request_with_reuse(request, uri, upstream, Some(connection)).await;
-        if let Some(err) = reuse_error {
-            handle_cached_live_upstream_failure(&pool, &stats, &cache_metadata, &err).await;
-        }
-        if let Some(reusable) = reusable {
-            store_cached_upstream(
-                &upstream_cache,
-                CachedUpstream {
-                    host,
-                    port,
-                    stream: reusable,
-                    metadata: cache_metadata,
-                },
-            )
-            .await;
-        }
-        response
-    } else {
-        let (response, forward_error) =
-            forward_request(request, uri, upstream, Some(connection)).await;
-        if reused_cached_upstream && let Some(err) = forward_error {
-            handle_cached_live_upstream_failure(&pool, &stats, &cache_metadata, &err).await;
-        }
-        response
-    }
-}
-
-struct CachedUpstream<S, M = ()> {
-    host: String,
-    port: u16,
-    stream: S,
-    metadata: M,
-}
-
-struct CachedLiveUpstreamMetadata {
-    route_backend: LiveRouteBackend,
-    account_name: String,
+    forward_request(request, uri, upstream, Some(connection))
+        .await
+        .0
 }
 
 fn empty_response(status: StatusCode) -> Response<ProxyBody> {
@@ -626,20 +567,6 @@ fn connect_established_response() -> Response<ProxyBody> {
 
 fn gateway_error_response(err: &UpstreamConnectError) -> Response<ProxyBody> {
     empty_response(gateway_error_status(err))
-}
-
-async fn handle_cached_live_upstream_failure(
-    pool: &SessionPool,
-    stats: &RuntimeStats,
-    cache_metadata: &CachedLiveUpstreamMetadata,
-    err: &UpstreamConnectError,
-) {
-    stats.record_connect_failure();
-    if matches!(cache_metadata.route_backend, LiveRouteBackend::Vpn)
-        && matches!(err, UpstreamConnectError::Failed)
-    {
-        pool.report_failure(&cache_metadata.account_name).await;
-    }
 }
 
 fn next_request_id() -> u64 {
@@ -835,6 +762,9 @@ async fn forward_request(
             return (empty_response(StatusCode::BAD_GATEWAY), None);
         };
         if let Some(data) = frame.data_ref() {
+            if data.is_empty() {
+                continue;
+            }
             if chunked_request {
                 let prefix = format!("{:X}\r\n", data.len());
                 if upstream.write_all(prefix.as_bytes()).await.is_err()
@@ -877,74 +807,6 @@ async fn forward_request(
     }
 }
 
-async fn forward_request_with_reuse<S>(
-    request: Request<Incoming>,
-    uri: Uri,
-    mut upstream: S,
-    connection: Option<ConnectionGuard>,
-) -> (Response<ProxyBody>, Option<S>, Option<UpstreamConnectError>)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (parts, mut body) = request.into_parts();
-    let request_allows_response_body = parts.method != Method::HEAD;
-    let mut upstream_request = format!(
-        "{} {} {}\r\n",
-        parts.method,
-        uri,
-        http_version_text(parts.version)
-    )
-    .into_bytes();
-    let mut forwarded_headers = http::HeaderMap::new();
-    for (name, value) in &parts.headers {
-        if should_strip_request_header(name) {
-            continue;
-        }
-        forwarded_headers.insert(name.clone(), value.clone());
-        push_header_line(&mut upstream_request, name, value);
-    }
-    upstream_request.extend_from_slice(b"\r\n");
-
-    record_client_to_upstream(
-        connection.as_ref(),
-        estimate_request_size(&parts.method, &uri, parts.version, &forwarded_headers, 0),
-    );
-
-    if upstream.write_all(&upstream_request).await.is_err() {
-        return (
-            empty_response(StatusCode::BAD_GATEWAY),
-            None,
-            Some(UpstreamConnectError::Failed),
-        );
-    }
-
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            return (empty_response(StatusCode::BAD_GATEWAY), None, None);
-        };
-        if let Some(data) = frame.data_ref() {
-            if upstream.write_all(data).await.is_err() {
-                return (
-                    empty_response(StatusCode::BAD_GATEWAY),
-                    None,
-                    Some(UpstreamConnectError::Failed),
-                );
-            }
-            record_client_to_upstream(connection.as_ref(), data.len());
-        }
-    }
-
-    match read_reusable_upstream_response(upstream, connection, request_allows_response_body).await
-    {
-        Ok((response, reusable)) => (response, reusable, None),
-        Err(_) => (
-            empty_response(StatusCode::BAD_GATEWAY),
-            None,
-            Some(UpstreamConnectError::Failed),
-        ),
-    }
-}
-
 async fn relay_upgraded_tunnel(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -964,40 +826,6 @@ fn should_strip_request_header(name: &http::header::HeaderName) -> bool {
         || name == CONNECTION
         || lower.eq_ignore_ascii_case("keep-alive")
         || name == EXPECT
-}
-
-fn client_requests_keep_alive(request: &Request<Incoming>) -> bool {
-    request
-        .headers()
-        .get(CONNECTION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
-        })
-}
-
-async fn take_cached_upstream<S, M>(
-    cache: &tokio::sync::Mutex<Option<CachedUpstream<S, M>>>,
-    host: &str,
-    port: u16,
-) -> Option<CachedUpstream<S, M>> {
-    let mut cache = cache.lock().await;
-    let cached = cache.take()?;
-    if cached.host == host && cached.port == port {
-        Some(cached)
-    } else {
-        None
-    }
-}
-
-async fn store_cached_upstream<S, M>(
-    cache: &tokio::sync::Mutex<Option<CachedUpstream<S, M>>>,
-    cached: CachedUpstream<S, M>,
-) {
-    let mut cache = cache.lock().await;
-    *cache = Some(cached);
 }
 
 fn estimate_request_size(
@@ -1038,84 +866,8 @@ async fn read_upstream_response(
     for (name, value) in head.forwarded_headers {
         builder = builder.header(name, value);
     }
-    builder = builder.header(CONNECTION, "close");
     let body = build_response_body(upstream, head.body_kind, initial_body, connection)?;
     builder.body(body).map_err(|err| err.to_string())
-}
-
-async fn read_reusable_upstream_response<S>(
-    mut upstream: S,
-    connection: Option<ConnectionGuard>,
-    request_allows_response_body: bool,
-) -> Result<(Response<ProxyBody>, Option<S>), String>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let mut buffer = Vec::with_capacity(1024);
-    let header_end = read_headers(&mut upstream, &mut buffer)
-        .await
-        .map_err(|err| err.to_string())?;
-    let header_bytes = &buffer[..header_end];
-    let head = parse_upstream_response_head(header_bytes, request_allows_response_body)?;
-    let initial_body = buffer[header_end..].to_vec();
-
-    if !head.can_reuse {
-        let mut builder = Response::builder().status(head.status_code);
-        for (name, value) in head.forwarded_headers {
-            builder = builder.header(name, value);
-        }
-        builder = builder.header(CONNECTION, "close");
-        let body = build_response_body(upstream, head.body_kind, initial_body, connection)?;
-        let response = builder.body(body).map_err(|err| err.to_string())?;
-        return Ok((response, None));
-    }
-
-    let body = match head.body_kind {
-        ResponseBodyKind::None => Vec::new(),
-        ResponseBodyKind::ContentLength(length) => {
-            let mut body = initial_body;
-            while body.len() < length {
-                let mut chunk = [0_u8; 8192];
-                let n = upstream
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                if n == 0 {
-                    return Err(
-                        "connection closed before reusable response body completed".to_string()
-                    );
-                }
-                body.extend_from_slice(&chunk[..n]);
-            }
-            body.truncate(length);
-            body
-        }
-        ResponseBodyKind::Chunked | ResponseBodyKind::ReadToEnd => unreachable!(),
-    };
-
-    if let Some(connection) = &connection {
-        connection.add_upstream_to_client_bytes(body.len() as u64);
-    }
-
-    let mut builder = Response::builder().status(head.status_code);
-    for (name, value) in head.forwarded_headers {
-        builder = builder.header(name, value);
-    }
-    let response = builder
-        .body(full_body(body, connection))
-        .map_err(|err| err.to_string())?;
-    Ok((response, Some(upstream)))
-}
-
-fn response_allows_reuse(header_lines: &[&str]) -> bool {
-    !header_lines.iter().any(|header| {
-        header.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("connection")
-                && value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        })
-    })
 }
 
 fn push_header_line(buffer: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) {
@@ -1175,11 +927,6 @@ fn parse_upstream_response_head(
 
     let header_lines: Vec<&str> = ascii_header_lines.iter().map(String::as_str).collect();
     let body_kind = response_body_kind(status_code, &header_lines, request_allows_response_body);
-    let can_reuse = response_allows_reuse(&header_lines)
-        && matches!(
-            body_kind,
-            ResponseBodyKind::None | ResponseBodyKind::ContentLength(_)
-        );
     let forwarded_headers = forwarded_headers
         .into_iter()
         .filter(|(name, _)| {
@@ -1193,7 +940,6 @@ fn parse_upstream_response_head(
     Ok(ParsedResponseHead {
         status_code,
         body_kind,
-        can_reuse,
         forwarded_headers,
     })
 }

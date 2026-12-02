@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -215,20 +215,38 @@ async fn handle_forward(
     request.extend_from_slice(b"Connection: close\r\n\r\n");
 
     upstream.write_all(&request).await?;
-    if !leftover.is_empty() {
-        upstream.write_all(&leftover).await?;
+    let initial_body_len = match body_kind {
+        RequestBodyKind::None => 0,
+        RequestBodyKind::ContentLength(length) => leftover.len().min(length),
+        RequestBodyKind::Chunked => leftover.len(),
+    };
+    if initial_body_len > 0 {
+        upstream.write_all(&leftover[..initial_body_len]).await?;
     }
     if matches!(request_control, RequestControl::ExpectContinue) {
         client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
     }
-    stream_remaining_request_body(&mut client, &mut upstream, &leftover, body_kind).await?;
-    tokio::io::copy(&mut upstream, &mut client).await?;
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let response = tokio::io::copy(&mut upstream_read, &mut client_write);
+    tokio::pin!(response);
+    tokio::select! {
+        result = stream_remaining_request_body(
+            &mut client_read, &mut upstream_write, &leftover[..initial_body_len], body_kind,
+        ) => {
+            result?;
+            response.await?;
+        }
+        result = &mut response => {
+            result?;
+        }
+    }
     Ok(())
 }
 
 async fn stream_remaining_request_body(
-    client: &mut TcpStream,
-    upstream: &mut crate::transport::VpnStream,
+    client: &mut (impl AsyncRead + Unpin),
+    upstream: &mut (impl AsyncWrite + Unpin),
     leftover: &[u8],
     body_kind: RequestBodyKind,
 ) -> io::Result<()> {
@@ -501,19 +519,56 @@ fn parse_absolute_target(target: &str) -> io::Result<(String, u16, String)> {
     let without_scheme = target
         .strip_prefix("http://")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported scheme"))?;
-    let mut parts = without_scheme.splitn(2, '/');
-    let authority = parts.next().unwrap_or_default();
-    let path = format!("/{}", parts.next().unwrap_or_default());
+    let authority_end = without_scheme
+        .find(['/', '?'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..authority_end];
+    let suffix = &without_scheme[authority_end..];
+    let path = if suffix.is_empty() || suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        suffix.to_string()
+    };
+    if authority.is_empty() || authority.contains('@') || target.contains('#') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid authority",
+        ));
+    }
     let (host, port) = split_host_port(authority, 80)?;
     Ok((host.to_string(), port, path))
 }
 
 fn split_host_port(target: &str, default_port: u16) -> io::Result<(&str, u16)> {
+    if let Some(rest) = target.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 host"))?;
+        let host = &rest[..end];
+        let suffix = &rest[end + 1..];
+        if host.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty host"));
+        }
+        if suffix.is_empty() {
+            return Ok((host, default_port));
+        }
+        let port = suffix
+            .strip_prefix(':')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 authority"))?
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
+        return Ok((host, port));
+    }
     if let Some((host, port)) = target.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host"));
+        }
         let port = port
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
         Ok((host, port))
+    } else if target.is_empty() {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "empty host"))
     } else {
         Ok((target, default_port))
     }
