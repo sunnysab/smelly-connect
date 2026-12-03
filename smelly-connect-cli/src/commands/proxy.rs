@@ -81,13 +81,18 @@ where
             .map_err(|err| format!("socks5 listener failed: {err}"))
         });
     }
+    if tasks.is_empty() {
+        return Err(CliError::Command("no proxy listener enabled".to_string()));
+    }
+
+    let mut management_tasks = tokio::task::JoinSet::<()>::new();
     #[cfg(feature = "management-api")]
     if config.management.enabled {
         let listen_management = config.management.listen.clone();
         let pool = pool.clone();
         let stats = stats.clone();
         let shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        management_tasks.spawn(async move {
             if let Err(err) =
                 crate::management::serve_management(listen_management, pool, stats, shutdown).await
             {
@@ -96,15 +101,11 @@ where
         });
     }
 
-    if tasks.is_empty() {
-        return Err(CliError::Command("no proxy listener enabled".to_string()));
-    }
-
     let mut shutdown_requested = false;
     let mut forced_abort = false;
     let mut first_error: Option<String> = None;
     let mut drain_deadline: Option<Instant> = None;
-    while !tasks.is_empty() {
+    while !tasks.is_empty() || !management_tasks.is_empty() {
         tokio::select! {
             _ = &mut shutdown, if !shutdown_requested => {
                 shutdown_requested = true;
@@ -118,7 +119,9 @@ where
             }, if shutdown_requested && !forced_abort && drain_deadline.is_some() => {
                 forced_abort = true;
                 tasks.abort_all();
+                management_tasks.abort_all();
             }
+            _ = management_tasks.join_next(), if !management_tasks.is_empty() => {}
             result = tasks.join_next(), if !tasks.is_empty() => {
                 let Some(result) = result else {
                     break;

@@ -167,7 +167,7 @@ protocol = "all"
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `enabled` | bool | `false` | 启用管理 API（需编译 `management-api` feature） |
-| `listen` | string | `"127.0.0.1:9090"` | 监听地址 |
+| `listen` | string | `"127.0.0.1:9090"` | TCP 监听地址，或 Unix 域套接字地址 `"unix:/absolute/path"` |
 
 ### `[logging]`
 
@@ -216,16 +216,39 @@ smelly-connect-cli inspect session                      # 查看已配置 / 就�
 ### `routes` / `status` — 管理 API 查询
 
 ```bash
-smelly-connect-cli routes                                # 拉取当前路由规则
-smelly-connect-cli status                                # 拉取健康状态和统计
-smelly-connect-cli status --management-api 127.0.0.1:9090
+smelly-connect-cli routes                                # 使用配置的管理地址拉取路由规则
+smelly-connect-cli status                                # 使用配置的管理地址拉取健康状态和统计
+smelly-connect-cli status --management-api 127.0.0.1:9090 # 覆盖管理地址
+smelly-connect-cli status --management-api unix:/run/smelly-connect/management.sock
 ```
 
-均通过管理 API 获取数据，需要目标服务已开启 management API。
+均通过管理 API 获取数据，客户端配置和目标服务都需要启用 management API。`routes` 使用配置的 `[management].listen`；`status` 默认使用该地址，也可用 `--management-api` 覆盖为 TCP 或 Unix 地址。
 
 ## 管理 API
 
-编译时需启用 `management-api` feature，运行时需配置 `[management].enabled = true`。
+编译时需启用 `management-api` feature，运行时需配置 `[management].enabled = true`。默认监听 TCP 回环地址 `127.0.0.1:9090`。管理 API 没有应用层鉴权，应限制 TCP 监听地址和网络访问范围。
+
+在支持 Unix 域套接字的平台上，也可使用绝对路径监听：
+
+```toml
+[management]
+enabled = true
+listen = "unix:/run/smelly-connect/management.sock"
+```
+
+启动前须确保套接字的直接父目录 `/run/smelly-connect` 已存在、由可信用户控制，且组用户和其他用户均无访问权限，常用权限为 `0700`；运行服务的用户需要有相应目录权限。套接字文件权限为 `0600`，允许连接套接字的用户可以访问管理 API。
+
+服务优雅退出时会清理套接字；异常结束后文件可能残留。确认没有进程绑定该套接字后，再手工清理残留文件。对已存在的路径应先确认其用途，不要一律删除。
+
+```bash
+# status 和 routes 默认使用配置中的 Unix 地址
+smelly-connect-cli status
+smelly-connect-cli routes
+
+# HTTP URL 的主机名是占位符，实际连接通过 Unix 套接字
+curl --unix-socket /run/smelly-connect/management.sock http://localhost/healthz
+curl --unix-socket /run/smelly-connect/management.sock http://localhost/routes
+```
 
 | 端点 | 说明 |
 |---|---|
