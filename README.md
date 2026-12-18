@@ -95,11 +95,11 @@ curl -x http://127.0.0.1:8080 https://jwxt.sit.edu.cn -I
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `min_pool_size` | u64 | `1` | 启动时预建联数 |
+| `min_pool_size` | u64 | `1` | 连接池持续维护的目标会话数 |
 | `connect_timeout_secs` | u64 | `20` | 回退超时（被会话和上游 TCP 建联的细粒度超时覆盖） |
 | `session_connect_timeout_secs` | u64 | `connect_timeout_secs` | 单会话建联超时 |
 | `healthcheck_interval_secs` | u64 | `60` | 健康检查间隔 |
-| `backoff_base_secs` | u64 | `30` | 摘除后首次恢复等待 |
+| `backoff_base_secs` | u64 | `30` | 指数退避基数，首次等待为基数的两倍，不超过最大等待时间 |
 | `backoff_max_secs` | u64 | `600` | 摘除后最大恢复等待 |
 
 ### `[[accounts]]` （数组）
@@ -259,20 +259,19 @@ curl --unix-socket /run/smelly-connect/management.sock http://localhost/routes
 
 ## 连接池
 
-池节点状态机：
+连接池只将请求分配给 `Active` 会话。启动时和定期维护时，如果可用和正在连接的会话总数不足 `min_pool_size`，连接池会从 `Idle` 账号中补足缺口。
 
-```
-Configured → Connecting → Ready ⇄ Suspect
-                 ↑            ↓ (累计失败达阈值)
-                 ├── HalfOpen ← Open
-                 └── (Disabled ← 永久认证失败，不再恢复)
+```text
+Idle → Connecting → Active
+Connecting → Disabled（密码错误）
+Connecting → Dead（暂时失败）
+Active → Dead（会话失效）
+Dead → Idle（退避到期）
 ```
 
-- **Ready** — 健康，才被轮询选中
-- **Suspect** — 有失败记录但仍在轮询池中
-- **Open** — 摘除状态，等待指数退避结束
-- **HalfOpen** — 退避结束，允许一次探测恢复
-- **Disabled** — 永久认证失败（如密码错误），永不自动恢复
+- **在线用户数已满**：网关返回 `Result=0` 和“当前在线用户数已达上限”时，如果建联超时预算允许，原账号会在 1 秒后额外尝试一次，不等下次维护。全池共享这一次机会，恢复到目标会话数后才重置。再次满员则按普通失败退避。
+- **密码错误**：仅当网关返回 `Result=0` 且消息为“密码错误”时，账号进入 `Disabled`，不再自动重试。修正配置后重启进程。
+- **其他失败**：未知拒绝、无效响应和连接超时均进入 `Dead`，按指数退避等待。退避到期后，维护任务将账号转回 `Idle`。网关提示文案不同也会走这条路径，请留意登录失败日志。
 - HTTP 空 upstream 返回 `503 Service Unavailable`；SOCKS5 返回 `0x03 Network Unreachable`
 - 听众 fd 耗尽（`EMFILE`/`ENFILE`）时，代理自动退避重试 `accept()`，不会崩溃
 

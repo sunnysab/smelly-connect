@@ -13,7 +13,7 @@ fn login_auth_challenge_extracts_required_fields() {
 
 #[test]
 fn login_success_preserves_twfid_fallback_behavior() {
-    let body = "<Response><Result>1</Result></Response>";
+    let body = "<Response><Result> <![CDATA[1]]> </Result></Response>";
     let twfid = parse_login_success(body, "previous-twfid").unwrap();
     assert_eq!(twfid, "previous-twfid");
 }

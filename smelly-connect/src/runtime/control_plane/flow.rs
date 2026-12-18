@@ -85,13 +85,18 @@ pub async fn run_control_plane(config: &EasyConnectConfig) -> Result<ControlPlan
         .form(&form)
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|err| Error::ControlPlane(ControlPlaneError::AuthFlowFailed(err.to_string())))?
         .text()
         .await
         .map_err(|err| Error::ControlPlane(ControlPlaneError::AuthFlowFailed(err.to_string())))?;
 
-    let authorized_twfid = crate::protocol::parse_login_psw_success(&login_psw_body, &parsed.twfid)
-        .map_err(|err| Error::ControlPlane(ControlPlaneError::from_auth_error(err)))?;
+    let authorized_twfid = crate::kernel::control::parse_login_response(
+        &login_psw_body,
+        &parsed.twfid,
+        &[&config.username, &config.password],
+    )
+    .map_err(|err| Error::ControlPlane(ControlPlaneError::from_auth_error(err)))?;
 
     let resource_body = client
         .get(format!("{base_url}/por/rclist.csp"))

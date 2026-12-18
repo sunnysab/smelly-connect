@@ -4,14 +4,13 @@ use roxmltree::Document;
 
 use super::messages::{LoginAuthChallenge, ResourceDocument};
 use crate::RouteProtocol;
+use crate::error::AuthError;
 use crate::resource::{DomainRule, IpRule, ResourceSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlParseError {
     MissingTag(&'static str),
     InvalidRsaExponent,
-    MissingSuccessMarker,
-    MissingTwfId,
 }
 
 pub fn parse_login_auth_challenge(body: &str) -> Result<LoginAuthChallenge, ControlParseError> {
@@ -37,15 +36,56 @@ pub fn parse_login_auth_challenge(body: &str) -> Result<LoginAuthChallenge, Cont
     })
 }
 
-pub fn parse_login_success(body: &str, current_twfid: &str) -> Result<String, ControlParseError> {
-    if !body.contains("<Result>1</Result>") {
-        return Err(ControlParseError::MissingSuccessMarker);
+pub fn parse_login_success(body: &str, current_twfid: &str) -> Result<String, AuthError> {
+    parse_login_response(body, current_twfid, &[])
+}
+
+pub(crate) fn parse_login_response(
+    body: &str,
+    current_twfid: &str,
+    sensitive: &[&str],
+) -> Result<String, AuthError> {
+    let doc = Document::parse(body).map_err(|_| AuthError::InvalidLoginResponse)?;
+    let root = doc.root_element();
+    // 只接受响应的唯一直接子字段，避免把注释、消息或嵌套标记当成登录结论。
+    let field = |name: &str| {
+        let mut fields = root.children().filter(|node| node.has_tag_name(name));
+        let Some(node) = fields.next() else {
+            return Ok(None);
+        };
+        if fields.next().is_some() || node.children().any(|child| !child.is_text()) {
+            return Err(AuthError::InvalidLoginResponse);
+        }
+        Ok(node.text().map(str::trim).filter(|text| !text.is_empty()))
+    };
+    let code = field("Result")?.ok_or(AuthError::InvalidLoginResponse)?;
+    let result: i32 = code.parse().map_err(|_| AuthError::InvalidLoginResponse)?;
+    if code != result.to_string() {
+        return Err(AuthError::InvalidLoginResponse);
+    }
+    let twfid = field("TwfID")?;
+    if result != 1 {
+        let message = field("Message")?.map(|text| {
+            // 截断前先检查完整消息，防止只记录了敏感值的前半部分。
+            if [current_twfid, twfid.unwrap_or_default()]
+                .into_iter()
+                .chain(sensitive.iter().copied())
+                .any(|value| !value.is_empty() && text.contains(value))
+            {
+                return "[redacted]".to_owned();
+            }
+            match text.char_indices().nth(256) {
+                Some((end, _)) => format!("{}…", &text[..end]),
+                None => text.to_owned(),
+            }
+        });
+        return Err(AuthError::LoginRejected { result, message });
     }
 
-    extract_tag(body, "TwfID")
-        .map(ToOwned::to_owned)
-        .or_else(|| (!current_twfid.is_empty()).then(|| current_twfid.to_string()))
-        .ok_or(ControlParseError::MissingTwfId)
+    twfid
+        .or_else(|| (!current_twfid.is_empty()).then_some(current_twfid))
+        .map(str::to_owned)
+        .ok_or(AuthError::MissingTwfId)
 }
 
 pub fn parse_resource_document(body: &str) -> Result<ResourceDocument, roxmltree::Error> {

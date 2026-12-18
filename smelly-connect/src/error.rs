@@ -47,11 +47,22 @@ impl Error {
             Self::ControlPlane(error) if error.is_permanent_auth_failure()
         )
     }
+
+    pub fn is_gateway_at_capacity(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlPlane(ControlPlaneError::GatewayAtCapacity(_))
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
-    MissingSuccessMarker,
+    InvalidLoginResponse,
+    LoginRejected {
+        result: i32,
+        message: Option<String>,
+    },
     MissingTwfId,
     InvalidModulusHex,
     InvalidPublicExponent,
@@ -61,7 +72,14 @@ pub enum AuthError {
 impl Display for AuthError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let label = match self {
-            Self::MissingSuccessMarker => "MissingSuccessMarker",
+            Self::InvalidLoginResponse => "invalid login response",
+            Self::LoginRejected { result, message } => {
+                write!(f, "login rejected: result={result}")?;
+                if let Some(message) = message {
+                    write!(f, ", message={message:?}")?;
+                }
+                return Ok(());
+            }
             Self::MissingTwfId => "MissingTwfId",
             Self::InvalidModulusHex => "InvalidModulusHex",
             Self::InvalidPublicExponent => "InvalidPublicExponent",
@@ -125,6 +143,7 @@ impl std::error::Error for RouteDecisionError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlPlaneError {
     AuthFlowFailed(String),
+    GatewayAtCapacity(AuthError),
     PermanentAuthFailure(AuthError),
     CaptchaRequired,
     ResourceParseFailed(String),
@@ -134,6 +153,7 @@ impl Display for ControlPlaneError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AuthFlowFailed(msg) => write!(f, "auth flow failed: {msg}"),
+            Self::GatewayAtCapacity(e) => write!(f, "gateway at capacity: {e}"),
             Self::PermanentAuthFailure(e) => write!(f, "permanent auth failure: {e}"),
             Self::CaptchaRequired => f.write_str("captcha required"),
             Self::ResourceParseFailed(msg) => write!(f, "resource parse failed: {msg}"),
@@ -144,7 +164,7 @@ impl Display for ControlPlaneError {
 impl std::error::Error for ControlPlaneError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::PermanentAuthFailure(e) => Some(e),
+            Self::GatewayAtCapacity(e) | Self::PermanentAuthFailure(e) => Some(e),
             _ => None,
         }
     }
@@ -152,11 +172,19 @@ impl std::error::Error for ControlPlaneError {
 
 impl ControlPlaneError {
     pub fn from_auth_error(error: AuthError) -> Self {
-        if matches!(error, AuthError::MissingSuccessMarker) {
-            Self::PermanentAuthFailure(error)
-        } else {
-            Self::AuthFlowFailed(error.to_string())
+        // Result=0 只表示本次登录被拒。只对明确的完整提示采取特殊策略。
+        if let AuthError::LoginRejected {
+            result: 0,
+            message: Some(message),
+        } = &error
+        {
+            match message.as_str() {
+                "密码错误" => return Self::PermanentAuthFailure(error),
+                "当前在线用户数已达上限" => return Self::GatewayAtCapacity(error),
+                _ => {}
+            }
         }
+        Self::AuthFlowFailed(error.to_string())
     }
 
     pub fn is_permanent_auth_failure(&self) -> bool {
@@ -267,17 +295,17 @@ mod tests {
     use super::{AuthError, ControlPlaneError, Error};
 
     #[test]
-    fn missing_success_marker_is_classified_as_permanent_auth_failure() {
-        let error = Error::ControlPlane(ControlPlaneError::from_auth_error(
-            AuthError::MissingSuccessMarker,
-        ));
-        assert!(error.is_permanent_auth_failure());
-        assert!(matches!(
-            error,
-            Error::ControlPlane(ControlPlaneError::PermanentAuthFailure(
-                AuthError::MissingSuccessMarker
-            ))
-        ));
+    fn gateway_capacity_rejection_is_not_a_permanent_auth_failure() {
+        let body = "<Response><Result>0</Result>\
+                    <Message><![CDATA[当前在线用户数已达上限]]></Message>\
+                    <TwfID>private-session</TwfID></Response>";
+        let auth = crate::protocol::parse_login_psw_success(body, "previous-session").unwrap_err();
+        let error = Error::ControlPlane(ControlPlaneError::from_auth_error(auth));
+        assert!(!error.is_permanent_auth_failure());
+        assert!(error.is_gateway_at_capacity());
+        assert!(error.to_string().contains("result=0"));
+        assert!(error.to_string().contains("当前在线用户数已达上限"));
+        assert!(!format!("{error:?}").contains("private-session"));
     }
 
     #[test]
