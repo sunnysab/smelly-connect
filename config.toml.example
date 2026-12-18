@@ -28,6 +28,10 @@ healthcheck_interval_secs = 60
 backoff_base_secs = 30
 # Exponential backoff cap.
 backoff_max_secs = 600
+# Cooldown before retrying an account whose login the gateway rejected
+# (wrong password, or a temporary refusal such as an overloaded gateway).
+# 0 keeps the account disabled until restart.
+disabled_cooldown_secs = 1800
 
 [proxy]
 # Timeout for TCP connect from the proxy to the upstream target.

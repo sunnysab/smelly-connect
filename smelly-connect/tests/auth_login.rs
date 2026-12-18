@@ -52,6 +52,17 @@ fn login_psw_success_keeps_existing_twfid_when_response_omits_it() {
 }
 
 #[test]
+fn login_psw_rejection_carries_gateway_message() {
+    let body = include_str!("fixtures/login_psw_rejected.xml");
+    let err =
+        smelly_connect::protocol::parse_login_psw_success(body, "previous-twfid").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        r#"MissingSuccessMarker (result="0", message="当前在线用户数已达上限")"#
+    );
+}
+
+#[test]
 fn assigned_ip_reply_extracts_ipv4() {
     let reply = [0x00, 0x00, 0x00, 0x00, 10, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
     let ip = smelly_connect::protocol::parse_assigned_ip_reply(&reply).unwrap();

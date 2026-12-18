@@ -4,13 +4,17 @@ use roxmltree::Document;
 
 use super::messages::{LoginAuthChallenge, ResourceDocument};
 use crate::RouteProtocol;
+use crate::error::LoginRejection;
 use crate::resource::{DomainRule, IpRule, ResourceSet};
+
+/// Longest gateway login message (in characters) kept for errors and logs.
+const MAX_LOGIN_MESSAGE_CHARS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlParseError {
     MissingTag(&'static str),
     InvalidRsaExponent,
-    MissingSuccessMarker,
+    MissingSuccessMarker(LoginRejection),
     MissingTwfId,
 }
 
@@ -39,13 +43,43 @@ pub fn parse_login_auth_challenge(body: &str) -> Result<LoginAuthChallenge, Cont
 
 pub fn parse_login_success(body: &str, current_twfid: &str) -> Result<String, ControlParseError> {
     if !body.contains("<Result>1</Result>") {
-        return Err(ControlParseError::MissingSuccessMarker);
+        return Err(ControlParseError::MissingSuccessMarker(
+            parse_login_rejection(body),
+        ));
     }
 
     extract_tag(body, "TwfID")
         .map(ToOwned::to_owned)
         .or_else(|| (!current_twfid.is_empty()).then(|| current_twfid.to_string()))
         .ok_or(ControlParseError::MissingTwfId)
+}
+
+/// Extracts only `<Result>` and `<Message>` from a failed login response.
+fn parse_login_rejection(body: &str) -> LoginRejection {
+    let result = extract_tag(body, "Result")
+        .map(strip_cdata)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_chars(value, MAX_LOGIN_MESSAGE_CHARS));
+    let message = extract_tag(body, "Message")
+        .map(strip_cdata)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_chars(value, MAX_LOGIN_MESSAGE_CHARS));
+    LoginRejection { result, message }
+}
+
+fn strip_cdata(value: &str) -> &str {
+    value
+        .strip_prefix("<![CDATA[")
+        .and_then(|inner| inner.strip_suffix("]]>"))
+        .unwrap_or(value)
+        .trim()
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    match value.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}...", &value[..end]),
+        None => value.to_string(),
+    }
 }
 
 pub fn parse_resource_document(body: &str) -> Result<ResourceDocument, roxmltree::Error> {

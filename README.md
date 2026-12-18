@@ -101,6 +101,7 @@ curl -x http://127.0.0.1:8080 https://jwxt.sit.edu.cn -I
 | `healthcheck_interval_secs` | u64 | `60` | 健康检查间隔 |
 | `backoff_base_secs` | u64 | `30` | 摘除后首次恢复等待 |
 | `backoff_max_secs` | u64 | `600` | 摘除后最大恢复等待 |
+| `disabled_cooldown_secs` | u64 | `1800` | 登录被网关明确拒绝（返回 `<Result>` 但不是 `1`）后的禁用冷却期，到期自动重试；`0` 表示禁用到进程重启 |
 
 ### `[[accounts]]` （数组）
 
@@ -265,14 +266,14 @@ curl --unix-socket /run/smelly-connect/management.sock http://localhost/routes
 Configured → Connecting → Ready ⇄ Suspect
                  ↑            ↓ (累计失败达阈值)
                  ├── HalfOpen ← Open
-                 └── (Disabled ← 永久认证失败，不再恢复)
+                 └── Disabled ← 登录被网关拒绝，冷却期后重试
 ```
 
 - **Ready** — 健康，才被轮询选中
 - **Suspect** — 有失败记录但仍在轮询池中
 - **Open** — 摘除状态，等待指数退避结束
 - **HalfOpen** — 退避结束，允许一次探测恢复
-- **Disabled** — 永久认证失败（如密码错误），永不自动恢复
+- **Disabled** — 登录被网关明确拒绝（密码错误，或网关繁忙等临时拒绝）；日志会带上网关返回的 `Result`/`Message`，`disabled_cooldown_secs` 到期后自动重试一次，仍被拒绝则再次进入冷却。响应里连 `<Result>` 都没有（空响应、错误页等）按普通失败走指数退避
 - HTTP 空 upstream 返回 `503 Service Unavailable`；SOCKS5 返回 `0x03 Network Unreachable`
 - 听众 fd 耗尽（`EMFILE`/`ENFILE`）时，代理自动退避重试 `accept()`，不会崩溃
 

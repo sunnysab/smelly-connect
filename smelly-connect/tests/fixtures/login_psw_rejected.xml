@@ -1,0 +1,5 @@
+<Response>
+  <Result>0</Result>
+  <Message><![CDATA[当前在线用户数已达上限]]></Message>
+  <TwfID>rejected-twfid</TwfID>
+</Response>

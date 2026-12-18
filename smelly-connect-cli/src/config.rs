@@ -45,6 +45,9 @@ pub struct PoolConfig {
     pub healthcheck_interval_secs: u64,
     pub backoff_base_secs: u64,
     pub backoff_max_secs: u64,
+    /// How long an account stays disabled after the gateway rejects its login
+    /// before it is retried. `0` keeps it disabled until the process restarts.
+    pub disabled_cooldown_secs: u64,
 }
 
 impl Default for PoolConfig {
@@ -56,6 +59,7 @@ impl Default for PoolConfig {
             healthcheck_interval_secs: 60,
             backoff_base_secs: 30,
             backoff_max_secs: 600,
+            disabled_cooldown_secs: 1800,
         }
     }
 }

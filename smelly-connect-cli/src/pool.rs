@@ -94,6 +94,8 @@ pub(crate) struct PoolConfig {
     min_pool_size: usize,
     backoff_base: Duration,
     backoff_max: Duration,
+    /// `None` keeps rejected accounts disabled until restart.
+    disabled_cooldown: Option<Duration>,
 }
 
 pub struct SessionPool {
@@ -232,6 +234,8 @@ impl SessionPool {
             min_pool_size: cfg.pool.min_pool_size,
             backoff_base: Duration::from_secs(cfg.pool.backoff_base_secs),
             backoff_max: Duration::from_secs(cfg.pool.backoff_max_secs),
+            disabled_cooldown: (cfg.pool.disabled_cooldown_secs > 0)
+                .then(|| Duration::from_secs(cfg.pool.disabled_cooldown_secs)),
         };
         let pool = Self {
             inner: Arc::new(Mutex::new(PoolState {
@@ -499,6 +503,16 @@ impl SessionPool {
                             "dead -> idle after backoff"
                         );
                     }
+                    AccountState::Disabled
+                        if node.backoff_until.is_some_and(|until| now >= until) =>
+                    {
+                        node.state = AccountState::Idle;
+                        node.backoff_until = None;
+                        tracing::info!(
+                            account = %node.account.name,
+                            "disabled -> idle after cooldown"
+                        );
+                    }
                     AccountState::Connecting
                         if node.backoff_until.is_some_and(|until| now >= until) =>
                     {
@@ -662,28 +676,50 @@ impl SessionPool {
                 }
             }
             Err(err) => {
-                if is_permanent_auth_failure(&err) {
-                    if let Some(node) = state.nodes.iter_mut().find(|n| n.account.name == name) {
-                        node.state = AccountState::Disabled;
-                        tracing::error!(account = %name, error = %err, "permanent auth failure, -> disabled");
-                    }
-                } else {
-                    if let Some(node) = state.nodes.iter_mut().find(|n| n.account.name == name) {
-                        node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
-                        node.backoff_until = Some(Instant::now() + node.backoff);
-                        node.state = AccountState::Dead;
-                        tracing::warn!(
-                            account = %name,
-                            error = %err,
-                            backoff_secs = node.backoff.as_secs(),
-                            "recover failed, -> dead"
-                        );
-                    }
+                if let Some(node) = state.nodes.iter_mut().find(|n| n.account.name == name) {
+                    self.mark_recover_failed(node, &err);
                 }
             }
         }
         state.notify.notify_waiters();
         drop(state);
+    }
+
+    /// Move a node whose recovery failed to Disabled (login rejected by the
+    /// gateway, retried after the cooldown) or Dead (any other failure, retried
+    /// with exponential backoff).
+    fn mark_recover_failed(&self, node: &mut AccountNode, err: &PoolError) {
+        let name = &node.account.name;
+        if is_permanent_auth_failure(err) {
+            node.backoff_until = self
+                .config
+                .disabled_cooldown
+                .map(|cooldown| Instant::now() + cooldown);
+            node.state = AccountState::Disabled;
+            match self.config.disabled_cooldown {
+                Some(cooldown) => tracing::error!(
+                    account = %name,
+                    error = %err,
+                    cooldown_secs = cooldown.as_secs(),
+                    "login rejected by gateway, -> disabled until cooldown"
+                ),
+                None => tracing::error!(
+                    account = %name,
+                    error = %err,
+                    "login rejected by gateway, -> disabled until restart"
+                ),
+            }
+        } else {
+            node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
+            node.backoff_until = Some(Instant::now() + node.backoff);
+            node.state = AccountState::Dead;
+            tracing::warn!(
+                account = %name,
+                error = %err,
+                backoff_secs = node.backoff.as_secs(),
+                "recover failed, -> dead"
+            );
+        }
     }
 }
 
@@ -834,7 +870,134 @@ fn build_local_route_overrides(
 
 #[cfg(test)]
 mod tests {
-    use super::PoolError;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use smelly_connect::LocalRouteOverrides;
+    use smelly_connect::domain::route_policy::RoutePolicy;
+    use smelly_connect::error::{AuthError, ControlPlaneError, LoginRejection};
+    use tokio::sync::Mutex;
+    use tokio::time::Instant;
+
+    use super::maintenance::PoolMaintenance;
+    use super::{AccountNode, AccountState, PoolConfig, PoolError, PoolState, SessionPool};
+    use crate::config::AccountConfig;
+
+    const BACKOFF_BASE: Duration = Duration::from_secs(30);
+    const COOLDOWN: Duration = Duration::from_secs(1800);
+
+    fn test_pool(disabled_cooldown: Option<Duration>) -> SessionPool {
+        let node = AccountNode {
+            account: AccountConfig {
+                name: "acc".to_string(),
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            state: AccountState::Connecting,
+            backoff: BACKOFF_BASE,
+            backoff_until: None,
+            probe_in_flight: false,
+        };
+        SessionPool {
+            inner: Arc::new(Mutex::new(PoolState {
+                nodes: vec![node],
+                cursor: 0,
+                total_reconnections: 0,
+                notify: Arc::new(tokio::sync::Notify::new()),
+            })),
+            maintenance: PoolMaintenance::new_shared(),
+            user_refs: Arc::new(AtomicUsize::new(1)),
+            counts_for_shutdown: false,
+            config: PoolConfig {
+                healthcheck_interval: Duration::from_secs(60),
+                connect_timeout: Duration::from_secs(7),
+                local_route_overrides: LocalRouteOverrides::default(),
+                route_policy: RoutePolicy::default(),
+                allow_all_routes: false,
+                keepalive_target: None,
+                // No server: maintenance ticks never start real connections.
+                server: None,
+                server_cert_policy: smelly_connect::ServerCertPolicy::Verify,
+                min_pool_size: 0,
+                backoff_base: BACKOFF_BASE,
+                backoff_max: Duration::from_secs(600),
+                disabled_cooldown,
+            },
+        }
+    }
+
+    fn login_failure(result: Option<&str>, message: Option<&str>) -> PoolError {
+        PoolError::session_connect_failed(smelly_connect::Error::ControlPlane(
+            ControlPlaneError::from_auth_error(AuthError::MissingSuccessMarker(LoginRejection {
+                result: result.map(str::to_string),
+                message: message.map(str::to_string),
+            })),
+        ))
+    }
+
+    async fn fail_recovery(pool: &SessionPool, err: PoolError) {
+        let mut state = pool.inner.lock().await;
+        pool.mark_recover_failed(&mut state.nodes[0], &err);
+    }
+
+    async fn node_state(pool: &SessionPool) -> (&'static str, Option<Instant>, Duration) {
+        let state = pool.inner.lock().await;
+        let node = &state.nodes[0];
+        (
+            super::state::state_label(&node.state),
+            node.backoff_until,
+            node.backoff,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn login_response_without_verdict_backs_off_instead_of_disabling() {
+        let pool = test_pool(Some(COOLDOWN));
+        let now = Instant::now();
+        fail_recovery(&pool, login_failure(None, None)).await;
+
+        let (label, until, backoff) = node_state(&pool).await;
+        assert_eq!(label, "Dead");
+        assert_eq!(backoff, BACKOFF_BASE * 2);
+        assert_eq!(until, Some(now + BACKOFF_BASE * 2));
+
+        tokio::time::advance(BACKOFF_BASE * 2).await;
+        pool.maintenance_tick().await;
+        assert_eq!(node_state(&pool).await.0, "Idle");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_login_is_disabled_until_cooldown_expires() {
+        let pool = test_pool(Some(COOLDOWN));
+        let now = Instant::now();
+        fail_recovery(&pool, login_failure(Some("0"), Some("busy"))).await;
+
+        let (label, until, _) = node_state(&pool).await;
+        assert_eq!(label, "Disabled");
+        assert_eq!(until, Some(now + COOLDOWN));
+
+        tokio::time::advance(COOLDOWN - Duration::from_secs(1)).await;
+        pool.maintenance_tick().await;
+        assert_eq!(node_state(&pool).await.0, "Disabled");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        pool.maintenance_tick().await;
+        let (label, until, _) = node_state(&pool).await;
+        assert_eq!(label, "Idle");
+        assert_eq!(until, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_cooldown_keeps_rejected_login_disabled() {
+        let pool = test_pool(None);
+        fail_recovery(&pool, login_failure(Some("0"), None)).await;
+        assert_eq!(node_state(&pool).await, ("Disabled", None, BACKOFF_BASE));
+
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        pool.maintenance_tick().await;
+        assert_eq!(node_state(&pool).await.0, "Disabled");
+    }
 
     #[test]
     fn pool_error_preserves_typed_smelly_connect_error() {

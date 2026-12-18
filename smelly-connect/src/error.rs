@@ -49,9 +49,42 @@ impl Error {
     }
 }
 
+/// Details the gateway returned with a login response that lacks the success marker.
+///
+/// Only the `<Result>` and `<Message>` elements are kept, so the error can be logged
+/// without leaking the TwfID or any other part of the response body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginRejection {
+    pub result: Option<String>,
+    pub message: Option<String>,
+}
+
+impl LoginRejection {
+    /// Whether the gateway answered with an explicit login verdict (`<Result>`).
+    ///
+    /// A response without `<Result>` (an empty body, an HTML error page, ...) is not
+    /// a credential decision and should be retried like any other failure.
+    pub fn has_verdict(&self) -> bool {
+        self.result.is_some()
+    }
+}
+
+impl Display for LoginRejection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match &self.result {
+            Some(result) => write!(f, "result={result:?}")?,
+            None => f.write_str("result=<missing>")?,
+        }
+        if let Some(message) = &self.message {
+            write!(f, ", message={message:?}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
-    MissingSuccessMarker,
+    MissingSuccessMarker(LoginRejection),
     MissingTwfId,
     InvalidModulusHex,
     InvalidPublicExponent,
@@ -61,7 +94,9 @@ pub enum AuthError {
 impl Display for AuthError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let label = match self {
-            Self::MissingSuccessMarker => "MissingSuccessMarker",
+            Self::MissingSuccessMarker(rejection) => {
+                return write!(f, "MissingSuccessMarker ({rejection})");
+            }
             Self::MissingTwfId => "MissingTwfId",
             Self::InvalidModulusHex => "InvalidModulusHex",
             Self::InvalidPublicExponent => "InvalidPublicExponent",
@@ -125,6 +160,11 @@ impl std::error::Error for RouteDecisionError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlPlaneError {
     AuthFlowFailed(String),
+    /// The gateway explicitly rejected the login (`<Result>` present but not `1`).
+    ///
+    /// This may be a wrong password, but EasyConnect also rejects valid accounts
+    /// temporarily (for example when the gateway is overloaded), so callers should
+    /// not treat it as final forever.
     PermanentAuthFailure(AuthError),
     CaptchaRequired,
     ResourceParseFailed(String),
@@ -152,10 +192,11 @@ impl std::error::Error for ControlPlaneError {
 
 impl ControlPlaneError {
     pub fn from_auth_error(error: AuthError) -> Self {
-        if matches!(error, AuthError::MissingSuccessMarker) {
-            Self::PermanentAuthFailure(error)
-        } else {
-            Self::AuthFlowFailed(error.to_string())
+        match &error {
+            AuthError::MissingSuccessMarker(rejection) if rejection.has_verdict() => {
+                Self::PermanentAuthFailure(error)
+            }
+            _ => Self::AuthFlowFailed(error.to_string()),
         }
     }
 
@@ -264,20 +305,52 @@ impl TransportError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, ControlPlaneError, Error};
+    use super::{AuthError, ControlPlaneError, Error, LoginRejection};
 
     #[test]
-    fn missing_success_marker_is_classified_as_permanent_auth_failure() {
+    fn explicit_login_rejection_is_classified_as_permanent_auth_failure() {
+        let rejection = LoginRejection {
+            result: Some("0".to_string()),
+            message: Some("auth failed".to_string()),
+        };
         let error = Error::ControlPlane(ControlPlaneError::from_auth_error(
-            AuthError::MissingSuccessMarker,
+            AuthError::MissingSuccessMarker(rejection.clone()),
         ));
         assert!(error.is_permanent_auth_failure());
-        assert!(matches!(
+        assert_eq!(
             error,
             Error::ControlPlane(ControlPlaneError::PermanentAuthFailure(
-                AuthError::MissingSuccessMarker
+                AuthError::MissingSuccessMarker(rejection)
             ))
-        ));
+        );
+    }
+
+    #[test]
+    fn missing_success_marker_without_verdict_is_a_generic_auth_flow_failure() {
+        let error =
+            ControlPlaneError::from_auth_error(AuthError::MissingSuccessMarker(LoginRejection {
+                result: None,
+                message: None,
+            }));
+        assert_eq!(
+            error,
+            ControlPlaneError::AuthFlowFailed(
+                "MissingSuccessMarker (result=<missing>)".to_string()
+            )
+        );
+        assert!(!error.is_permanent_auth_failure());
+    }
+
+    #[test]
+    fn login_rejection_display_includes_result_and_message() {
+        let error = AuthError::MissingSuccessMarker(LoginRejection {
+            result: Some("0".to_string()),
+            message: Some("line1\nline2".to_string()),
+        });
+        assert_eq!(
+            error.to_string(),
+            r#"MissingSuccessMarker (result="0", message="line1\nline2")"#
+        );
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::error::{AuthError, ProtocolError};
 
 pub fn parse_login_psw_success(body: &str, current_twfid: &str) -> Result<String, AuthError> {
     crate::kernel::control::parse_login_success(body, current_twfid).map_err(|err| match err {
-        crate::kernel::control::ControlParseError::MissingSuccessMarker => {
-            AuthError::MissingSuccessMarker
+        crate::kernel::control::ControlParseError::MissingSuccessMarker(rejection) => {
+            AuthError::MissingSuccessMarker(rejection)
         }
         crate::kernel::control::ControlParseError::MissingTwfId => AuthError::MissingTwfId,
         crate::kernel::control::ControlParseError::MissingTag(_)
