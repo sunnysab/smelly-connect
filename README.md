@@ -263,14 +263,16 @@ curl --unix-socket /run/smelly-connect/management.sock http://localhost/routes
 
 ```text
 Idle → Connecting → Active
-Connecting → Disabled（密码错误）
+Connecting → Disabled（凭据错误）
 Connecting → Dead（暂时失败）
 Active → Dead（会话失效）
 Dead → Idle（退避到期）
 ```
 
+登录被拒时，优先读取网关返回的 `Message`；如果字段缺失或内容为空，则读取 `Note`。两者使用相同的脱敏和长度限制。
+
 - **在线用户数已满**：网关返回 `Result=0` 和“当前在线用户数已达上限”时，如果建联超时预算允许，原账号会在 1 秒后额外尝试一次，不等下次维护。全池共享这一次机会，恢复到目标会话数后才重置。再次满员则按普通失败退避。
-- **密码错误**：仅当网关返回 `Result=0` 且消息为“密码错误”时，账号进入 `Disabled`，不再自动重试。修正配置后重启进程。
+- **凭据错误**：仅当网关返回 `Result=0` 且提示为“密码错误”或 `Invalid username or password!` 时，账号进入 `Disabled`，不再自动重试。修正用户名或密码后重启进程。
 - **其他失败**：未知拒绝、无效响应和连接超时均进入 `Dead`，按指数退避等待。退避到期后，维护任务将账号转回 `Idle`。网关提示文案不同也会走这条路径，请留意登录失败日志。
 - HTTP 空 upstream 返回 `503 Service Unavailable`；SOCKS5 返回 `0x03 Network Unreachable`
 - 听众 fd 耗尽（`EMFILE`/`ENFILE`）时，代理自动退避重试 `accept()`，不会崩溃

@@ -4,7 +4,7 @@ use roxmltree::Document;
 
 use super::messages::{LoginAuthChallenge, ResourceDocument};
 use crate::RouteProtocol;
-use crate::error::AuthError;
+use crate::error::{AuthError, LoginRejectionReason};
 use crate::resource::{DomainRule, IpRule, ResourceSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,21 @@ pub(crate) fn parse_login_response(
     }
     let twfid = field("TwfID")?;
     if result != 1 {
-        let message = field("Message")?.map(|text| {
+        let message = match field("Message")? {
+            Some(text) => Some(text),
+            None => field("Note")?,
+        };
+        // 先判断完整提示，再脱敏。用户名可能恰好是固定提示的一部分。
+        let reason = match (result, message) {
+            (0, Some("密码错误" | "Invalid username or password!")) => {
+                LoginRejectionReason::InvalidCredentials
+            }
+            (0, Some("当前在线用户数已达上限")) => {
+                LoginRejectionReason::GatewayAtCapacity
+            }
+            _ => LoginRejectionReason::Unknown,
+        };
+        let message = message.map(|text| {
             // 截断前先检查完整消息，防止只记录了敏感值的前半部分。
             if [current_twfid, twfid.unwrap_or_default()]
                 .into_iter()
@@ -79,7 +93,11 @@ pub(crate) fn parse_login_response(
                 None => text.to_owned(),
             }
         });
-        return Err(AuthError::LoginRejected { result, message });
+        return Err(AuthError::LoginRejected {
+            result,
+            reason,
+            message,
+        });
     }
 
     twfid

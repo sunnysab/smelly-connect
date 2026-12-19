@@ -56,11 +56,19 @@ impl Error {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRejectionReason {
+    InvalidCredentials,
+    GatewayAtCapacity,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
     InvalidLoginResponse,
     LoginRejected {
         result: i32,
+        reason: LoginRejectionReason,
         message: Option<String>,
     },
     MissingTwfId,
@@ -73,7 +81,9 @@ impl Display for AuthError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let label = match self {
             Self::InvalidLoginResponse => "invalid login response",
-            Self::LoginRejected { result, message } => {
+            Self::LoginRejected {
+                result, message, ..
+            } => {
                 write!(f, "login rejected: result={result}")?;
                 if let Some(message) = message {
                     write!(f, ", message={message:?}")?;
@@ -172,19 +182,17 @@ impl std::error::Error for ControlPlaneError {
 
 impl ControlPlaneError {
     pub fn from_auth_error(error: AuthError) -> Self {
-        // Result=0 只表示本次登录被拒。只对明确的完整提示采取特殊策略。
-        if let AuthError::LoginRejected {
-            result: 0,
-            message: Some(message),
-        } = &error
-        {
-            match message.as_str() {
-                "密码错误" => return Self::PermanentAuthFailure(error),
-                "当前在线用户数已达上限" => return Self::GatewayAtCapacity(error),
-                _ => {}
-            }
+        match error {
+            AuthError::LoginRejected {
+                reason: LoginRejectionReason::InvalidCredentials,
+                ..
+            } => Self::PermanentAuthFailure(error),
+            AuthError::LoginRejected {
+                reason: LoginRejectionReason::GatewayAtCapacity,
+                ..
+            } => Self::GatewayAtCapacity(error),
+            _ => Self::AuthFlowFailed(error.to_string()),
         }
-        Self::AuthFlowFailed(error.to_string())
     }
 
     pub fn is_permanent_auth_failure(&self) -> bool {
@@ -298,6 +306,7 @@ mod tests {
     fn gateway_capacity_rejection_is_not_a_permanent_auth_failure() {
         let body = "<Response><Result>0</Result>\
                     <Message><![CDATA[当前在线用户数已达上限]]></Message>\
+                    <Note><![CDATA[Invalid username or password!]]></Note>\
                     <TwfID>private-session</TwfID></Response>";
         let auth = crate::protocol::parse_login_psw_success(body, "previous-session").unwrap_err();
         let error = Error::ControlPlane(ControlPlaneError::from_auth_error(auth));
