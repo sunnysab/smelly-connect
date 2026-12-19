@@ -1,4 +1,7 @@
 use axum::extract::State;
+use axum::http::HeaderValue;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
@@ -7,6 +10,10 @@ use tokio::sync::watch;
 
 use crate::pool::{PoolHealthStatus, PoolSummary, SessionPool};
 use crate::runtime::RuntimeStats;
+
+#[cfg(target_os = "linux")]
+mod fd;
+mod metrics;
 
 #[derive(Clone)]
 struct ManagementState {
@@ -157,6 +164,7 @@ fn router(pool: SessionPool, runtime_stats: RuntimeStats) -> Router {
         .route("/stats", get(stats_snapshot))
         .route("/nodes", get(nodes))
         .route("/routes", get(routes))
+        .route("/metrics", get(metrics))
         .with_state(state)
 }
 
@@ -184,4 +192,16 @@ async fn nodes(State(state): State<ManagementState>) -> Json<NodesResponse> {
 
 async fn routes(State(state): State<ManagementState>) -> Json<crate::pool::RoutesSnapshot> {
     Json(state.pool.routes_snapshot().await)
+}
+
+async fn metrics(State(state): State<ManagementState>) -> impl IntoResponse {
+    let pool = state.pool.summary().await;
+    let snapshot = state.stats.snapshot(pool);
+    (
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static(metrics::CONTENT_TYPE),
+        )],
+        metrics::render(&snapshot),
+    )
 }

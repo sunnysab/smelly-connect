@@ -256,7 +256,28 @@ curl --unix-socket /run/smelly-connect/management.sock http://localhost/routes
 | `GET /stats` | 连接统计、流量统计、503 计数（按 http/socks5 分开） |
 | `GET /nodes` | 逐节点状态、失败次数、当前阶段 |
 | `GET /routes` | 当前已加载的域名规则、IP 规则、静态 DNS |
+| `GET /metrics` | Prometheus 文本格式的运行指标 |
 
+### 指标
+
+`/metrics` 的 `Content-Type` 为 `text/plain; version=0.0.4; charset=utf-8`，可直接作为 Prometheus 的抓取目标。所有指标以 `smelly_` 开头，按协议区分的指标带 `protocol="http"|"socks5"` 标签，数值与 `/stats` 一致。
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `smelly_open_fds{type="socket\|pipe\|anon\|other"}` | gauge | 当前进程打开的 fd 数，每次抓取时扫描 `/proc/self/fd` 按 link 目标分类；仅 Linux 可用，`/proc` 未挂载时该组指标不输出 |
+| `smelly_connections_in_flight{protocol}` | gauge | 已接受、尚未结束的代理连接数（占用监听器并发名额） |
+| `smelly_http_tunnels_active` | gauge | 已建立、仍在转发的 CONNECT 隧道数 |
+| `smelly_listener_accept_errors_total{protocol,errno}` | counter | 监听器 `accept` 失败次数，按 errno 分组，常见值 `24` 为 EMFILE、`23` 为 ENFILE |
+| `smelly_over_capacity_rejects_total{protocol}` | counter | 因达到并发上限而返回 503 的连接数 |
+| `smelly_service_unavailable_no_ready_session_total{protocol}` | counter | 因没有可用会话而返回 503 的请求数 |
+| `smelly_pool_accounts{state}` | gauge | 账号状态计数，`state` 取 `idle`、`connecting`、`active`、`dead`、`disabled` |
+| `smelly_pool_reconnections_total` | counter | 会话重连总次数 |
+| `smelly_connections_current{protocol}` | gauge | 已连上上游、仍在转发的连接数 |
+| `smelly_connections_total{protocol}` | counter | 已连上上游的连接总数 |
+| `smelly_client_to_upstream_bytes_total{protocol}` | counter | 客户端发往上游的字节数 |
+| `smelly_upstream_to_client_bytes_total{protocol}` | counter | 上游发回客户端的字节数 |
+
+`smelly_open_fds` 的四类之和即进程当前的 fd 总数，其中包含抓取请求自身占用的连接和扫描时持有的目录 fd。fd 数逼近上限时，对比 `socket`、`pipe`、`anon` 的增长趋势，再结合 `smelly_connections_in_flight` 和 `smelly_http_tunnels_active` 判断是连接堆积还是句柄泄漏。
 ## 连接池
 
 连接池只将请求分配给 `Active` 会话。启动时和定期维护时，如果可用和正在连接的会话总数不足 `min_pool_size`，连接池会从 `Idle` 账号中补足缺口。

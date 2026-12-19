@@ -264,7 +264,11 @@ async fn serve_http_with_limit(
                         accept_retry_log_state.reset();
                         accepted
                     }
-                    Err(err) if should_retry_listener_accept(&err) => {
+                    Err(err) => {
+                        stats.record_listener_accept_error(ProxyProtocol::Http, &err);
+                        if !should_retry_listener_accept(&err) {
+                            return Err(err.to_string());
+                        }
                         if accept_retry_log_state.should_warn() {
                             tracing::warn!(
                                 protocol = tracing::field::display("http"),
@@ -276,16 +280,17 @@ async fn serve_http_with_limit(
                         tokio::time::sleep(LISTENER_ACCEPT_RETRY_BACKOFF).await;
                         continue;
                     }
-                    Err(err) => return Err(err.to_string()),
                 };
                 let permit = limiter.clone().try_acquire_owned();
                 let pool = pool.clone();
                 let stats = stats.clone();
                 match permit {
                     Ok(permit) => {
+                        let in_flight = stats.enter_in_flight(ProxyProtocol::Http);
                         let shutdown = shutdown.clone();
                         clients.spawn(async move {
                             let _permit = permit;
+                            let _in_flight = in_flight;
                             if let Err(err) =
                                 handle_live_client(stream, pool, stats, connect_timeout, shutdown).await
                             {
@@ -456,11 +461,13 @@ async fn handle_live_request(
         };
         stats.record_connect_success();
         let connection = stats.open_connection(ProxyProtocol::Http);
+        let tunnel_stats = stats.clone();
         let tunnel: Tunnel = Box::pin(async move {
             let Ok(upgraded) = on_upgrade.await else {
                 tracing::warn!(request_id, target = %target, "http connect upgrade failed");
                 return;
             };
+            let _tunnel = tunnel_stats.open_http_tunnel();
             tracing::info!(request_id, target = %target, "http connect tunnel established");
             let mut client = TokioIo::new(upgraded);
             let mut upstream = upstream;

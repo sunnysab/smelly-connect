@@ -97,7 +97,11 @@ async fn serve_socks5_with_limit(
                         accept_retry_log_state.reset();
                         accepted
                     }
-                    Err(err) if should_retry_listener_accept(&err) => {
+                    Err(err) => {
+                        stats.record_listener_accept_error(ProxyProtocol::Socks5, &err);
+                        if !should_retry_listener_accept(&err) {
+                            return Err(err.to_string());
+                        }
                         if accept_retry_log_state.should_warn() {
                             tracing::warn!(
                                 protocol = tracing::field::display("socks5"),
@@ -109,15 +113,16 @@ async fn serve_socks5_with_limit(
                         tokio::time::sleep(LISTENER_ACCEPT_RETRY_BACKOFF).await;
                         continue;
                     }
-                    Err(err) => return Err(err.to_string()),
                 };
                 let permit = limiter.clone().try_acquire_owned();
                 let pool = pool.clone();
                 let stats = stats.clone();
                 match permit {
                     Ok(permit) => {
+                        let in_flight = stats.enter_in_flight(ProxyProtocol::Socks5);
                         clients.spawn(async move {
                             let _permit = permit;
+                            let _in_flight = in_flight;
                             if let Err(err) = handle_live_client(
                                 stream,
                                 pool,
