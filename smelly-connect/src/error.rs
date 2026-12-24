@@ -305,15 +305,18 @@ mod tests {
     #[test]
     fn gateway_capacity_rejection_is_not_a_permanent_auth_failure() {
         let body = "<Response><Result>0</Result>\
-                    <Message><![CDATA[当前在线用户数已达上限]]></Message>\
-                    <Note><![CDATA[Invalid username or password!]]></Note>\
+                    <Note><![CDATA[Number of licensed users has reached the upper limit!]]></Note>\
                     <TwfID>private-session</TwfID></Response>";
         let auth = crate::protocol::parse_login_psw_success(body, "previous-session").unwrap_err();
         let error = Error::ControlPlane(ControlPlaneError::from_auth_error(auth));
         assert!(!error.is_permanent_auth_failure());
         assert!(error.is_gateway_at_capacity());
         assert!(error.to_string().contains("result=0"));
-        assert!(error.to_string().contains("当前在线用户数已达上限"));
+        assert!(
+            error
+                .to_string()
+                .contains("Number of licensed users has reached the upper limit!")
+        );
         assert!(!format!("{error:?}").contains("private-session"));
     }
 
