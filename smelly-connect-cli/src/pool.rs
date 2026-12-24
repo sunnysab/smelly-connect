@@ -71,14 +71,15 @@ struct AccountNode {
     state: AccountState,
     backoff: Duration,
     backoff_until: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 struct PoolState {
     nodes: Vec<AccountNode>,
     cursor: usize,
     total_reconnections: u64,
-    // 网关容量由全池共享，补足目标会话数前只允许一次快速重试。
-    capacity_retry_used: bool,
+    // 网关满员时，下一次允许登录的时间；为空表示没有满员。
+    capacity_retry_at: Option<Instant>,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -95,11 +96,18 @@ pub(crate) struct PoolConfig {
     min_pool_size: usize,
     backoff_base: Duration,
     backoff_max: Duration,
+    #[cfg(test)]
+    test_connect: Option<TestConnect>,
 }
+
+#[cfg(test)]
+type TestConnect = Arc<dyn Fn(&str) -> Result<Session, PoolError> + Send + Sync>;
 
 pub struct SessionPool {
     inner: Arc<Mutex<PoolState>>,
     maintenance: Arc<PoolMaintenance>,
+    // 满员状态变化时唤醒维护任务，不等下一次定期维护。
+    maintenance_wake: Arc<tokio::sync::Notify>,
     user_refs: Arc<AtomicUsize>,
     counts_for_shutdown: bool,
     config: PoolConfig,
@@ -121,7 +129,8 @@ impl Drop for SessionPool {
 
 const DEFAULT_SESSION_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const ACQUIRE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(200);
-const CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// 网关满员时，全池每隔多久用一个账号试探一次。
+const CAPACITY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolError {
@@ -176,6 +185,7 @@ impl SessionPool {
         Self {
             inner: Arc::clone(&self.inner),
             maintenance: Arc::clone(&self.maintenance),
+            maintenance_wake: Arc::clone(&self.maintenance_wake),
             user_refs: Arc::clone(&self.user_refs),
             counts_for_shutdown,
             config: self.config.clone(),
@@ -215,6 +225,7 @@ impl SessionPool {
                 state: AccountState::Idle,
                 backoff: Duration::from_secs(cfg.pool.backoff_base_secs),
                 backoff_until: None,
+                last_attempt: None,
             })
             .collect();
 
@@ -231,16 +242,19 @@ impl SessionPool {
             min_pool_size: cfg.pool.min_pool_size,
             backoff_base: Duration::from_secs(cfg.pool.backoff_base_secs),
             backoff_max: Duration::from_secs(cfg.pool.backoff_max_secs),
+            #[cfg(test)]
+            test_connect: None,
         };
         let pool = Self {
             inner: Arc::new(Mutex::new(PoolState {
                 nodes,
                 cursor: 0,
                 total_reconnections: 0,
-                capacity_retry_used: false,
+                capacity_retry_at: None,
                 notify: Arc::new(tokio::sync::Notify::new()),
             })),
             maintenance: PoolMaintenance::new_shared(),
+            maintenance_wake: Arc::new(tokio::sync::Notify::new()),
             user_refs: Arc::new(AtomicUsize::new(1)),
             counts_for_shutdown: true,
             config,
@@ -388,14 +402,25 @@ impl SessionPool {
             if *shutdown.borrow() {
                 return;
             }
+            let mut next_regular = Instant::now() + interval;
             loop {
+                let next_tick = pool
+                    .capacity_retry_due()
+                    .await
+                    .map_or(next_regular, |retry_at| retry_at.min(next_regular));
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(interval) => {
+                    _ = pool.maintenance_wake.notified() => {
+                        pool.maintenance_tick().await;
+                    }
+                    _ = tokio::time::sleep_until(next_tick) => {
+                        if next_tick == next_regular {
+                            next_regular = Instant::now() + interval;
+                        }
                         pool.maintenance_tick().await;
                     }
                 }
@@ -516,39 +541,13 @@ impl SessionPool {
         }
 
         // Phase 2: fill deficit
-        let deficit = {
-            let state = self.inner.lock().await;
-            let active = self.active_count_locked(&state);
-            let connecting = state
-                .nodes
-                .iter()
-                .filter(|n| matches!(n.state, AccountState::Connecting))
-                .count();
-            let target = self.config.min_pool_size;
-            if target > active + connecting {
-                target - active - connecting
-            } else {
-                0
-            }
-        };
-
         let deadline = now + self.config.connect_timeout;
+        let accounts = {
+            let mut state = self.inner.lock().await;
+            self.claim_accounts_locked(&mut state, now, deadline)
+        };
         let mut handles = Vec::new();
-        for _ in 0..deficit {
-            let account = {
-                let mut state = self.inner.lock().await;
-                let Some(node) = state
-                    .nodes
-                    .iter_mut()
-                    .find(|node| matches!(node.state, AccountState::Idle))
-                else {
-                    break;
-                };
-                node.state = AccountState::Connecting;
-                node.backoff_until = Some(deadline);
-                node.account.clone()
-            };
-
+        for account in accounts {
             let pool = self.clone_with_refcount(false);
             let mut shutdown = self.maintenance.subscribe();
             handles.push(tokio::spawn(async move {
@@ -565,48 +564,94 @@ impl SessionPool {
         handles
     }
 
+    fn deficit_locked(&self, state: &PoolState) -> usize {
+        let occupied = state
+            .nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.state,
+                    AccountState::Active(_) | AccountState::Connecting
+                )
+            })
+            .count();
+        self.config.min_pool_size.saturating_sub(occupied)
+    }
+
+    /// 选出这次要登录的账号并标记为 `Connecting`，优先选最久没有尝试过的。
+    /// 网关满员时，到重试时间才放行，且每次只放行一个。
+    fn claim_accounts_locked(
+        &self,
+        state: &mut PoolState,
+        now: Instant,
+        deadline: Instant,
+    ) -> Vec<AccountConfig> {
+        let mut limit = self.deficit_locked(state);
+        if let Some(retry_at) = state.capacity_retry_at {
+            if now < retry_at {
+                return Vec::new();
+            }
+            limit = limit.min(1);
+        }
+
+        let mut accounts = Vec::new();
+        for _ in 0..limit {
+            let Some(node) = state
+                .nodes
+                .iter_mut()
+                .filter(|node| matches!(node.state, AccountState::Idle))
+                .min_by_key(|node| node.last_attempt)
+            else {
+                break;
+            };
+            node.state = AccountState::Connecting;
+            node.backoff_until = Some(deadline);
+            node.last_attempt = Some(now);
+            accounts.push(node.account.clone());
+        }
+        if state.capacity_retry_at.is_some() && !accounts.is_empty() {
+            // 试探结束后会重新设置；这里兜底，防止试探期间放行其他账号。
+            state.capacity_retry_at = Some(deadline + CAPACITY_RETRY_INTERVAL);
+        }
+        accounts
+    }
+
+    /// 网关满员且有账号可以试探时，返回下一次试探的时间。
+    async fn capacity_retry_due(&self) -> Option<Instant> {
+        let state = self.inner.lock().await;
+        let can_retry = self.deficit_locked(&state) > 0
+            && state
+                .nodes
+                .iter()
+                .any(|node| matches!(node.state, AccountState::Idle));
+        state.capacity_retry_at.filter(|_| can_retry)
+    }
+
     async fn connect_account(
         &self,
         account: &AccountConfig,
         deadline: Instant,
     ) -> Result<Session, PoolError> {
-        let connect = || {
-            EasyConnectConfig::new(
-                &self.config.server,
-                account.username.clone(),
-                account.password.clone(),
-            )
-            .with_server_cert_policy(self.config.server_cert_policy.clone())
-            .with_captcha_handler(CaptchaHandler::from_async(|_, _| async move {
-                Err(CaptchaError::new(
-                    "captcha callback not configured for smelly-connect-cli",
-                ))
-            }))
-            .connect()
-        };
-        // 两次尝试和中间等待共用一次建联的超时预算，也一起响应池关闭。
-        let session = tokio::time::timeout_at(deadline, async {
-            let result = connect().await;
-            if let Err(err) = &result
-                && err.is_gateway_at_capacity()
-                && self.reserve_capacity_retry(deadline).await
-            {
-                tracing::info!(
-                    account = %account.name,
-                    error = %err,
-                    retry_secs = CAPACITY_RETRY_DELAY.as_secs(),
-                    "gateway at capacity, retrying once"
-                );
-                tokio::time::sleep(CAPACITY_RETRY_DELAY).await;
-                if Instant::now() < deadline {
-                    return connect().await;
-                }
-            }
-            result
-        })
-        .await
-        .map_err(|_| PoolError::new("session connect timeout"))?
-        .map_err(PoolError::session_connect_failed)?;
+        #[cfg(test)]
+        if let Some(connect) = &self.config.test_connect {
+            return connect(&account.name);
+        }
+        let connect = EasyConnectConfig::new(
+            &self.config.server,
+            account.username.clone(),
+            account.password.clone(),
+        )
+        .with_server_cert_policy(self.config.server_cert_policy.clone())
+        .with_captcha_handler(CaptchaHandler::from_async(|_, _| async move {
+            Err(CaptchaError::new(
+                "captcha callback not configured for smelly-connect-cli",
+            ))
+        }))
+        .connect();
+        let session = tokio::time::timeout_at(deadline, connect)
+            .await
+            .map_err(|_| PoolError::new("session connect timeout"))?
+            .map_err(PoolError::session_connect_failed)?;
         Ok(apply_pool_routing(
             session,
             &self.config.local_route_overrides,
@@ -615,43 +660,56 @@ impl SessionPool {
         ))
     }
 
-    async fn reserve_capacity_retry(&self, deadline: Instant) -> bool {
-        let mut state = self.inner.lock().await;
-        if state.capacity_retry_used || Instant::now() + CAPACITY_RETRY_DELAY >= deadline {
-            return false;
-        }
-        state.capacity_retry_used = true;
-        true
-    }
-
     async fn recover_account_session(&self, account: &AccountConfig, deadline: Instant) {
         let name = &account.name;
         let result = self.connect_account(account, deadline).await;
+        self.finish_connect(name, deadline, result).await;
+    }
+
+    async fn finish_connect(
+        &self,
+        name: &str,
+        deadline: Instant,
+        result: Result<Session, PoolError>,
+    ) {
         let mut state = self.inner.lock().await;
+        let was_full = state.capacity_retry_at.is_some();
         let Some(node) = state.nodes.iter_mut().find(|node| {
-            node.account.name == *name
+            node.account.name == name
                 && matches!(node.state, AccountState::Connecting)
                 && node.backoff_until == Some(deadline)
         }) else {
             // 维护任务已处理超时，不能让迟到的结果覆盖新状态。
             return;
         };
+        let mut retry_at = was_full.then(|| Instant::now() + CAPACITY_RETRY_INTERVAL);
         match result {
             Ok(session) => {
-                let pooled = self.wrap_live_session(name.clone(), session);
+                // 登录成功说明已有空位，立即补足其余会话。
+                retry_at = None;
+                let pooled = self.wrap_live_session(name.to_owned(), session);
                 node.state = AccountState::Active(Box::new(pooled));
                 node.backoff = self.config.backoff_base;
                 node.backoff_until = None;
                 state.total_reconnections += 1;
-                if self.active_count_locked(&state) >= self.config.min_pool_size {
-                    state.capacity_retry_used = false;
-                }
                 tracing::info!(account = %name, "recover -> active");
             }
             Err(err) if is_permanent_auth_failure(&err) => {
                 node.state = AccountState::Disabled;
                 node.backoff_until = None;
                 tracing::error!(account = %name, error = %err, "permanent auth failure, -> disabled");
+            }
+            Err(err) if is_gateway_at_capacity(&err) => {
+                // 满员不是账号的问题，不累加退避，由全池统一控制重试节奏。
+                node.state = AccountState::Idle;
+                node.backoff_until = None;
+                retry_at = Some(Instant::now() + CAPACITY_RETRY_INTERVAL);
+                tracing::warn!(
+                    account = %name,
+                    error = %err,
+                    retry_secs = CAPACITY_RETRY_INTERVAL.as_secs(),
+                    "gateway at capacity, -> idle"
+                );
             }
             Err(err) => {
                 node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
@@ -664,6 +722,10 @@ impl SessionPool {
                     "recover failed, -> dead"
                 );
             }
+        }
+        state.capacity_retry_at = retry_at;
+        if was_full || retry_at.is_some() {
+            self.maintenance_wake.notify_one();
         }
         state.notify.notify_waiters();
     }
@@ -687,6 +749,12 @@ fn apply_pool_routing(
         .with_local_route_overrides(merged_local_route_overrides)
         .with_route_policy(route_policy)
         .with_allow_all_routes(allow_all_routes)
+}
+
+fn is_gateway_at_capacity(error: &PoolError) -> bool {
+    error
+        .underlying_error()
+        .is_some_and(smelly_connect::Error::is_gateway_at_capacity)
 }
 
 fn merge_local_route_overrides(
@@ -759,7 +827,169 @@ fn build_local_route_overrides(
 
 #[cfg(test)]
 mod tests {
-    use super::PoolError;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
+
+    use smelly_connect::error::{AuthError, ControlPlaneError, LoginRejectionReason};
+    use smelly_connect::resolver::SessionResolver;
+    use smelly_connect::resource::ResourceSet;
+    use smelly_connect::transport::TransportStack;
+
+    use super::*;
+
+    fn test_pool(
+        accounts: usize,
+        min_pool_size: usize,
+        connect: impl Fn(&str) -> Result<Session, PoolError> + Send + Sync + 'static,
+    ) -> SessionPool {
+        SessionPool {
+            inner: Arc::new(Mutex::new(PoolState {
+                nodes: (0..accounts)
+                    .map(|index| AccountNode {
+                        account: AccountConfig {
+                            name: format!("acct-{index}"),
+                            username: String::new(),
+                            password: String::new(),
+                        },
+                        state: AccountState::Idle,
+                        backoff: Duration::from_secs(30),
+                        backoff_until: None,
+                        last_attempt: None,
+                    })
+                    .collect(),
+                cursor: 0,
+                total_reconnections: 0,
+                capacity_retry_at: None,
+                notify: Arc::default(),
+            })),
+            maintenance: PoolMaintenance::new_shared(),
+            maintenance_wake: Arc::default(),
+            user_refs: Arc::new(AtomicUsize::new(1)),
+            counts_for_shutdown: true,
+            config: PoolConfig {
+                healthcheck_interval: Duration::from_secs(60),
+                connect_timeout: Duration::from_secs(5),
+                local_route_overrides: LocalRouteOverrides::default(),
+                route_policy: RoutePolicy::default(),
+                allow_all_routes: true,
+                keepalive_target: None,
+                server: String::new(),
+                server_cert_policy: smelly_connect::ServerCertPolicy::Verify,
+                min_pool_size,
+                backoff_base: Duration::from_secs(30),
+                backoff_max: Duration::from_secs(600),
+                test_connect: Some(Arc::new(connect)),
+            },
+        }
+    }
+
+    fn test_session() -> Session {
+        Session::new(
+            Ipv4Addr::LOCALHOST,
+            ResourceSet::default(),
+            SessionResolver::new(HashMap::new(), None, HashMap::new()),
+            TransportStack::new(|_| async { Err(std::io::Error::other("unused")) }),
+        )
+    }
+
+    fn at_capacity() -> PoolError {
+        PoolError::session_connect_failed(smelly_connect::Error::ControlPlane(
+            ControlPlaneError::from_auth_error(AuthError::LoginRejected {
+                result: 0,
+                reason: LoginRejectionReason::GatewayAtCapacity,
+                message: None,
+            }),
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_gateway_is_probed_by_one_account_and_refilled_once_available() {
+        let started = Instant::now();
+        let attempts = Arc::new(StdMutex::new(Vec::new()));
+        let pool = test_pool(8, 3, {
+            let attempts = Arc::clone(&attempts);
+            move |name| {
+                let elapsed = started.elapsed();
+                attempts.lock().unwrap().push((elapsed, name.to_owned()));
+                if elapsed < Duration::from_secs(300) {
+                    Err(at_capacity())
+                } else {
+                    Ok(test_session())
+                }
+            }
+        });
+
+        pool.maintenance_tick().await;
+        pool.spawn_background_maintenance_task();
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert_eq!(pool.ready_count().await, 0);
+        {
+            let attempts = attempts.lock().unwrap();
+            let probes = &attempts[3..];
+            assert_eq!(probes.len(), 29);
+            assert!(
+                probes
+                    .windows(2)
+                    .all(|pair| pair[1].0 - pair[0].0 >= CAPACITY_RETRY_INTERVAL)
+            );
+            // 各账号轮流试探，不会一直用同一个。
+            let mut first_round: Vec<_> = attempts[..8].iter().map(|(_, name)| name).collect();
+            first_round.sort();
+            first_round.dedup();
+            assert_eq!(first_round.len(), 8);
+        }
+
+        // 空出名额后，不超过一个试探间隔就补足目标会话数。
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(pool.ready_count().await, 3);
+        assert_eq!(attempts.lock().unwrap().len(), 3 + 29 + 3);
+        let state = pool.inner.lock().await;
+        assert!(state.capacity_retry_at.is_none());
+        assert!(
+            state
+                .nodes
+                .iter()
+                .all(|node| node.backoff == Duration::from_secs(30))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_probe_backs_off_that_account_and_keeps_probing() {
+        let started = Instant::now();
+        let pool = test_pool(3, 1, move |_| match started.elapsed().as_secs() {
+            0..5 => Err(at_capacity()),
+            5..15 => Err(PoolError::new("session connect timeout")),
+            _ => Ok(test_session()),
+        });
+
+        pool.maintenance_tick().await;
+        pool.spawn_background_maintenance_task();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let dead = pool.summary().await.dead_nodes;
+        assert_eq!((pool.ready_count().await, dead), (0, 1));
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(pool.ready_count().await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_failures_wait_for_regular_maintenance() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let pool = test_pool(4, 1, {
+            let attempts = Arc::clone(&attempts);
+            move |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err(PoolError::new("session connect timeout"))
+            }
+        });
+
+        pool.maintenance_tick().await;
+        pool.spawn_background_maintenance_task();
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.capacity_retry_due().await, None);
+        assert_eq!(pool.summary().await.dead_nodes, 1);
+    }
 
     #[test]
     fn pool_error_preserves_typed_smelly_connect_error() {

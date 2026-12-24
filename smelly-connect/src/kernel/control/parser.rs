@@ -74,7 +74,7 @@ pub(crate) fn parse_login_response(
             (0, Some("密码错误" | "Invalid username or password!")) => {
                 LoginRejectionReason::InvalidCredentials
             }
-            (0, Some("当前在线用户数已达上限")) => {
+            (0, Some("Number of licensed users has reached the upper limit!")) => {
                 LoginRejectionReason::GatewayAtCapacity
             }
             _ => LoginRejectionReason::Unknown,
