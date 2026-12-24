@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::domain::route_policy::RoutePolicy;
 use crate::error::{Error, ProxyError, RouteDecisionError, TransportError};
@@ -19,6 +19,9 @@ use crate::runtime::tasks::keepalive::KeepaliveHandle;
 use crate::target::TargetAddr;
 use crate::transport::{TransportStack, VpnStream, VpnUdpSocket};
 use crate::{RouteProtocol, domain::route_match};
+
+/// 隧道没有收到任何数据时，连续多少次保活失败才判定会话失效。
+const KEEPALIVE_FAILURE_THRESHOLD: u32 = 3;
 
 fn elapsed_ms(started: std::time::Instant) -> u64 {
     started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
@@ -373,6 +376,10 @@ impl EasyConnectSession {
         self.start_icmp_keepalive_with_failure_handler(target, interval, || {})
     }
 
+    /// 定期检查隧道，判定会话失效时调用 `on_failure`。
+    ///
+    /// 目标无响应或解析失败时，连续 [`KEEPALIVE_FAILURE_THRESHOLD`] 次才算失效，
+    /// 期间收到过其他数据包则重新计数；隧道本身已关闭时立即算失效。
     pub fn start_icmp_keepalive_with_failure_handler<T, F>(
         &self,
         target: T,
@@ -389,16 +396,31 @@ impl EasyConnectSession {
         let on_failure = Arc::new(on_failure);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
+            let mut failures = 0;
+            let mut last_inbound = 0;
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     _ = async {
-                        let failed = match resolve_keepalive_target(&resolver, &target).await {
-                            Ok(ip) => transport.icmp_ping(ip).await.is_err(),
-                            Err(_) => true,
+                        let result = match resolve_keepalive_target(&resolver, &target).await {
+                            Ok(ip) => transport.check_alive(ip, &mut last_inbound).await,
+                            Err(err) => Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("keepalive target unresolved: {err:?}"),
+                            )),
                         };
-                        if failed {
-                            on_failure();
+                        match result {
+                            Ok(()) => failures = 0,
+                            Err(err) => {
+                                failures += 1;
+                                debug!(failures, error = %err, "icmp keepalive failed");
+                                if err.kind() != io::ErrorKind::TimedOut
+                                    || failures >= KEEPALIVE_FAILURE_THRESHOLD
+                                {
+                                    failures = 0;
+                                    on_failure();
+                                }
+                            }
                         }
                         tokio::time::sleep(interval).await;
                     } => {}
@@ -646,6 +668,74 @@ impl From<&str> for IcmpKeepAliveTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// 用固定的 ping 结果跑保活，返回一段时间内 ping 和判定失效的次数。
+    async fn run_keepalive(
+        ping_error: impl Fn(usize) -> Option<io::ErrorKind> + Send + Sync + 'static,
+        inbound_per_ping: u64,
+    ) -> (usize, usize) {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let inbound = Arc::new(AtomicU64::new(0));
+        let transport = TransportStack::new(|_| async { Err(io::Error::other("unused")) })
+            .with_inbound_counter(Arc::clone(&inbound))
+            .with_icmp_pinger({
+                let pings = Arc::clone(&pings);
+                move |_| {
+                    inbound.fetch_add(inbound_per_ping, Ordering::Relaxed);
+                    let error = ping_error(pings.fetch_add(1, Ordering::Relaxed));
+                    async move { error.map_or(Ok(()), |kind| Err(kind.into())) }
+                }
+            });
+        let session = EasyConnectSession::new(
+            Ipv4Addr::LOCALHOST,
+            ResourceSet::default(),
+            SessionResolver::new(HashMap::new(), None, HashMap::new()),
+            transport,
+        );
+        let handle = session.start_icmp_keepalive_with_failure_handler(
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(10),
+            {
+                let failures = Arc::clone(&failures);
+                move || {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        // 0、10、20、30、40 秒各检查一次。
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        handle.shutdown().await.unwrap();
+        (
+            pings.load(Ordering::Relaxed),
+            failures.load(Ordering::Relaxed),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_tolerates_scattered_ping_timeouts() {
+        let result = run_keepalive(|n| (n != 2).then_some(io::ErrorKind::TimedOut), 0).await;
+        assert_eq!(result, (5, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_fails_after_consecutive_timeouts_on_silent_tunnel() {
+        let result = run_keepalive(|_| Some(io::ErrorKind::TimedOut), 0).await;
+        assert_eq!(result, (5, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_ignores_silent_target_while_tunnel_receives_packets() {
+        let result = run_keepalive(|_| Some(io::ErrorKind::TimedOut), 1).await;
+        assert_eq!(result, (5, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_reports_closed_tunnel_immediately() {
+        let result = run_keepalive(|_| Some(io::ErrorKind::BrokenPipe), 1).await;
+        assert_eq!(result, (5, 5));
+    }
 
     #[tokio::test]
     async fn vpn_stream_keeps_session_alive() {
