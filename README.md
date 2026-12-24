@@ -22,7 +22,7 @@ Rust 实现的 EasyConnect VPN 客户端。
 - **smelly-connect-cli** — CLI 工具，支持前台 `proxy` 服务、`test` 诊断、`inspect` / `status` / `routes` 查询，可选管理 API。
 - **smelly-tls** — 面向 EasyConnect 旧协议的 TLS 1.1 客户端，用于数据面隧道握手与加解密。完整数据隧道仅支持 RC4-SHA 和 null compression；token 引导阶段还可协商 AES-128-SHA。
 
-主库版本：`smelly-connect v0.7.1`
+主库版本：`smelly-connect v0.7.2`
 
 ## 快速开始
 
