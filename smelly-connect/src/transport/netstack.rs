@@ -3,6 +3,7 @@ use std::future::{pending, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
@@ -43,6 +44,7 @@ const OUTBOUND_PACKET_CAPACITY: usize = 1024;
 #[derive(Clone)]
 struct SmolStack {
     actor: NetstackActorHandle,
+    inbound_packets: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -61,6 +63,7 @@ struct NetstackActor {
     /// 待发送数据包受容量限制；设备满时暂停接收和生成数据包。
     pending_outbound: VecDeque<Vec<u8>>,
     shutdown_error: Arc<Mutex<Option<SharedIoError>>>,
+    inbound_packets: Arc<AtomicU64>,
     local_ip: Ipv4Addr,
     next_port: u16,
     next_icmp_seq: u16,
@@ -219,6 +222,7 @@ pub fn build_transport_from_packet_device(
     let connect_stack = stack.clone();
     let udp_stack = stack.clone();
     let ping_stack = stack.clone();
+    let inbound_packets = Arc::clone(&stack.inbound_packets);
     let device = Arc::new(device);
 
     Ok(TransportStack::new(move |target: TargetAddr| {
@@ -236,7 +240,8 @@ pub fn build_transport_from_packet_device(
     .with_icmp_pinger(move |target| {
         let stack = ping_stack.clone();
         async move { stack.ping(target).await }
-    }))
+    })
+    .with_inbound_counter(inbound_packets))
 }
 
 impl SmolStack {
@@ -262,6 +267,7 @@ impl SmolStack {
 
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let shutdown_error = Arc::new(Mutex::new(None));
+        let inbound_packets = Arc::new(AtomicU64::new(0));
         let actor = NetstackActor {
             device,
             iface,
@@ -271,6 +277,7 @@ impl SmolStack {
             pending_pings: HashMap::new(),
             pending_outbound: VecDeque::new(),
             shutdown_error: Arc::clone(&shutdown_error),
+            inbound_packets: Arc::clone(&inbound_packets),
             local_ip,
             next_port: 10000,
             next_icmp_seq: 1,
@@ -287,6 +294,7 @@ impl SmolStack {
                 commands: commands_tx,
                 shutdown_error,
             },
+            inbound_packets,
         }
     }
 
@@ -459,6 +467,7 @@ impl NetstackActor {
                 maybe_packet = inbound_rx.recv(), if self.pending_outbound.len() < OUTBOUND_PACKET_CAPACITY => {
                     match maybe_packet {
                         Some(packet) => {
+                            self.inbound_packets.fetch_add(1, Ordering::Relaxed);
                             self.device.push_inbound(packet);
                             None
                         }
@@ -1734,6 +1743,23 @@ mod tests {
 
     fn noop_waker() -> Waker {
         Waker::noop().clone()
+    }
+
+    #[tokio::test]
+    async fn inbound_packets_are_counted() {
+        let (vpn_tx, vpn_rx) = mpsc::channel(4);
+        let (stack_tx, _stack_rx) = mpsc::channel(4);
+        let stack = SmolStack::new(Ipv4Addr::new(10, 0, 0, 8), vpn_rx, stack_tx);
+
+        vpn_tx.send(vec![0; 20]).await.unwrap();
+        vpn_tx.send(vec![0; 20]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while stack.inbound_packets.load(Ordering::Relaxed) != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("inbound packets should be counted");
     }
 
     #[tokio::test]

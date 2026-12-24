@@ -71,7 +71,6 @@ struct AccountNode {
     state: AccountState,
     backoff: Duration,
     backoff_until: Option<Instant>,
-    probe_in_flight: bool,
 }
 
 struct PoolState {
@@ -121,8 +120,6 @@ impl Drop for SessionPool {
 }
 
 const DEFAULT_SESSION_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const DEFAULT_VPN_HEALTH_PROBE_ATTEMPTS: usize = 3;
-const DEFAULT_VPN_HEALTH_PROBE_DELAY: Duration = Duration::from_millis(200);
 const ACQUIRE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(200);
 const CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -218,7 +215,6 @@ impl SessionPool {
                 state: AccountState::Idle,
                 backoff: Duration::from_secs(cfg.pool.backoff_base_secs),
                 backoff_until: None,
-                probe_in_flight: false,
             })
             .collect();
 
@@ -376,12 +372,11 @@ impl SessionPool {
     fn mark_node_dead(&self, node: &mut AccountNode) {
         node.backoff = state::next_backoff(node.backoff, self.config.backoff_max);
         node.backoff_until = Some(Instant::now() + node.backoff);
-        node.probe_in_flight = false;
         node.state = AccountState::Dead;
         tracing::warn!(
             account = %node.account.name,
             backoff_secs = node.backoff.as_secs(),
-            "active session marked dead after proxy failure"
+            "active session marked dead"
         );
     }
 
@@ -567,61 +562,6 @@ impl SessionPool {
             }));
         }
 
-        // Phase 3: health probe Active nodes (if keepalive_target is configured)
-        if self.config.keepalive_target.is_some() {
-            let targets = {
-                let mut state = self.inner.lock().await;
-                let mut out = Vec::new();
-                for node in &mut state.nodes {
-                    if node.probe_in_flight {
-                        continue;
-                    }
-                    if let Some((live, keepalive)) = match &node.state {
-                        AccountState::Active(session) => session
-                            .session()
-                            .zip(session._keepalive.as_ref())
-                            .map(|(live, keepalive)| (live.clone(), Arc::downgrade(keepalive))),
-                        _ => None,
-                    } {
-                        node.probe_in_flight = true;
-                        out.push((node.account.name.clone(), live, keepalive));
-                    }
-                }
-                out
-            };
-
-            if let Some(ref target) = self.config.keepalive_target {
-                for (name, session, keepalive) in targets {
-                    let pool = self.clone_with_refcount(false);
-                    let target = target.clone();
-                    tokio::spawn(async move {
-                        let result = probe_live_session_health(
-                            &session,
-                            smelly_connect::session::IcmpKeepAliveTarget::from(target),
-                        )
-                        .await;
-                        let mut state = pool.inner.lock().await;
-                        if let Some(node) = state.nodes.iter_mut().find(|node| {
-                            node.account.name == name
-                                && matches!(&node.state, AccountState::Active(session)
-                                if session._keepalive.as_ref().is_some_and(|current| {
-                                    std::sync::Weak::ptr_eq(
-                                        &keepalive,
-                                        &Arc::downgrade(current),
-                                    )
-                                }))
-                        }) {
-                            if result.is_err() {
-                                pool.mark_node_dead(node);
-                            } else {
-                                node.probe_in_flight = false;
-                            }
-                        }
-                    });
-                }
-            }
-        }
-
         handles
     }
 
@@ -733,29 +673,6 @@ fn is_permanent_auth_failure(error: &PoolError) -> bool {
     error
         .underlying_error()
         .is_some_and(smelly_connect::Error::is_permanent_auth_failure)
-}
-
-async fn probe_live_session_health(
-    session: &Session,
-    target: smelly_connect::session::IcmpKeepAliveTarget,
-) -> Result<(), ()> {
-    let resolved_target = match target {
-        smelly_connect::session::IcmpKeepAliveTarget::Ip(ip) => ip,
-        host @ smelly_connect::session::IcmpKeepAliveTarget::Host(_) => {
-            session.resolve_icmp_target(host).await.map_err(|_| ())?
-        }
-    };
-
-    for attempt in 0..DEFAULT_VPN_HEALTH_PROBE_ATTEMPTS {
-        if session.icmp_ping_ip(resolved_target).await.is_ok() {
-            return Ok(());
-        }
-        if attempt + 1 < DEFAULT_VPN_HEALTH_PROBE_ATTEMPTS {
-            tokio::time::sleep(DEFAULT_VPN_HEALTH_PROBE_DELAY).await;
-        }
-    }
-
-    Err(())
 }
 
 fn apply_pool_routing(

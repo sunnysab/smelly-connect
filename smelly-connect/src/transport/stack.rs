@@ -3,6 +3,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::TargetAddr;
 use crate::transport::{VpnStream, VpnUdpSocket};
@@ -19,6 +20,7 @@ pub struct TransportStack {
     connector: Arc<Connector>,
     udp_binder: Option<Arc<UdpBinder>>,
     pinger: Option<Arc<Pinger>>,
+    inbound_packets: Arc<AtomicU64>,
 }
 
 impl TransportStack {
@@ -31,6 +33,7 @@ impl TransportStack {
             connector: Arc::new(move |target| Box::pin(connector(target))),
             udp_binder: None,
             pinger: None,
+            inbound_packets: Arc::default(),
         }
     }
 
@@ -52,6 +55,12 @@ impl TransportStack {
         self
     }
 
+    /// 共享隧道的收包计数，供 [`Self::check_alive`] 判断隧道是否仍有数据。
+    pub(crate) fn with_inbound_counter(mut self, inbound_packets: Arc<AtomicU64>) -> Self {
+        self.inbound_packets = inbound_packets;
+        self
+    }
+
     pub async fn connect<T>(&self, target: T) -> io::Result<VpnStream>
     where
         T: Into<TargetAddr>,
@@ -70,6 +79,24 @@ impl TransportStack {
         match &self.pinger {
             Some(pinger) => pinger(target).await,
             None => Err(io::Error::other("icmp ping unsupported")),
+        }
+    }
+
+    /// 检查隧道是否存活。目标主机不回应 ping 不等于隧道失效：
+    /// 自上次检查以来只要收到过其他数据包，就说明隧道仍然可用。
+    ///
+    /// `last_inbound` 由调用方在多次检查之间保留。
+    pub(crate) async fn check_alive(
+        &self,
+        target: Ipv4Addr,
+        last_inbound: &mut u64,
+    ) -> io::Result<()> {
+        let result = self.icmp_ping(target).await;
+        let inbound = self.inbound_packets.load(Ordering::Relaxed);
+        let received = std::mem::replace(last_inbound, inbound) != inbound;
+        match result {
+            Err(err) if err.kind() == io::ErrorKind::TimedOut && received => Ok(()),
+            result => result,
         }
     }
 }
