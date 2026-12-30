@@ -9,11 +9,15 @@ server = "vpn1.sit.edu.cn"
 # and legacy TLS bootstrap/tunnel flows. Defaults to false.
 # When set to true, this overrides ca_cert and skips hostname/trust checks.
 insecure_skip_verify = false
-# Explicitly disable all session/pool ICMP probing when false.
-enable_icmp_keepalive = true
-# Optional session-level keepalive target used by the CLI pool/service layer.
-# If unset, ICMP probing stays disabled instead of falling back to vpn.server.
+# Explicitly disable the session keepalive when false.
+# The old name enable_icmp_keepalive is still accepted.
+enable_keepalive = true
+# Optional keepalive target. Each session sends it an HTTP GET through the tunnel.
+# Format: [http://]host[:port][/path]. HTTPS is not supported.
+# If unset, the keepalive stays disabled instead of falling back to vpn.server.
 default_keepalive_host = "jwxt.sit.edu.cn"
+# Seconds to wait between keepalive requests. Must be greater than zero.
+keepalive_interval_secs = 10
 
 [pool]
 # Number of accounts to connect immediately during startup.

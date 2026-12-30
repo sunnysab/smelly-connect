@@ -82,16 +82,16 @@ impl TransportStack {
         }
     }
 
-    /// 检查隧道是否存活。目标主机不回应 ping 不等于隧道失效：
+    /// 用 `probe` 检查隧道是否存活。目标主机不回应探测不等于隧道失效：
     /// 自上次检查以来只要收到过其他数据包，就说明隧道仍然可用。
     ///
     /// `last_inbound` 由调用方在多次检查之间保留。
     pub(crate) async fn check_alive(
         &self,
-        target: Ipv4Addr,
+        probe: impl Future<Output = io::Result<()>>,
         last_inbound: &mut u64,
     ) -> io::Result<()> {
-        let result = self.icmp_ping(target).await;
+        let result = probe.await;
         let inbound = self.inbound_packets.load(Ordering::Relaxed);
         let received = std::mem::replace(last_inbound, inbound) != inbound;
         match result {
