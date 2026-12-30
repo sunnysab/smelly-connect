@@ -1,8 +1,9 @@
 [vpn]
 server = "vpn1.sit.edu.cn"
 insecure_skip_verify = false
-enable_icmp_keepalive = true
+enable_keepalive = true
 default_keepalive_host = "jwxt.sit.edu.cn"
+keepalive_interval_secs = 10
 
 [pool]
 min_pool_size = 2

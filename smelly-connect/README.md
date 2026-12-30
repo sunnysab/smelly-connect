@@ -16,7 +16,7 @@
 - `connect_tcp()`
 - 本地 HTTP 代理
 - `reqwest_client()`
-- ICMP keepalive
+- ICMP / HTTP GET keepalive
 
 示例程序：
 

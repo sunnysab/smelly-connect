@@ -15,7 +15,7 @@ use crate::error::{Error, ProxyError, RouteDecisionError, TransportError};
 use crate::proxy::http::ProxyHandle;
 use crate::resolver::SessionResolver;
 use crate::resource::{DomainRule, IpRule, ResourceSet};
-use crate::runtime::tasks::keepalive::KeepaliveHandle;
+use crate::runtime::tasks::keepalive::{HttpKeepAliveTarget, KeepaliveHandle};
 use crate::target::TargetAddr;
 use crate::transport::{TransportStack, VpnStream, VpnUdpSocket};
 use crate::{RouteProtocol, domain::route_match};
@@ -393,7 +393,57 @@ impl EasyConnectSession {
         let target = target.into();
         let transport = self.inner.transport.clone();
         let resolver = self.inner.resolver.clone();
-        let on_failure = Arc::new(on_failure);
+        self.spawn_keepalive(interval, on_failure, move || {
+            let (target, transport, resolver) =
+                (target.clone(), transport.clone(), resolver.clone());
+            async move {
+                let ip = resolve_for_probe(&resolver, &target).await?;
+                transport.icmp_ping(ip).await
+            }
+        })
+    }
+
+    /// 定期经隧道向目标发送 HTTP GET，判定会话失效时调用 `on_failure`。
+    ///
+    /// 收到任意状态码的响应都算成功，不跟随重定向；失效判定规则与
+    /// [`Self::start_icmp_keepalive_with_failure_handler`] 相同。
+    /// 请求始终走隧道，不受路由规则影响。
+    pub fn start_http_keepalive_with_failure_handler<F>(
+        &self,
+        target: HttpKeepAliveTarget,
+        interval: Duration,
+        on_failure: F,
+    ) -> KeepaliveHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let host = IcmpKeepAliveTarget::from(target.host.as_str());
+        let transport = self.inner.transport.clone();
+        let resolver = self.inner.resolver.clone();
+        self.spawn_keepalive(interval, on_failure, move || {
+            let (host, target) = (host.clone(), target.clone());
+            let (transport, resolver) = (transport.clone(), resolver.clone());
+            async move {
+                let ip = resolve_for_probe(&resolver, &host).await?;
+                target
+                    .get(&transport, SocketAddr::from((ip, target.port)))
+                    .await
+            }
+        })
+    }
+
+    fn spawn_keepalive<F, P, Fut>(
+        &self,
+        interval: Duration,
+        on_failure: F,
+        probe: P,
+    ) -> KeepaliveHandle
+    where
+        F: Fn() + Send + Sync + 'static,
+        P: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let transport = self.inner.transport.clone();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut failures = 0;
@@ -402,18 +452,11 @@ impl EasyConnectSession {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     _ = async {
-                        let result = match resolve_keepalive_target(&resolver, &target).await {
-                            Ok(ip) => transport.check_alive(ip, &mut last_inbound).await,
-                            Err(err) => Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!("keepalive target unresolved: {err:?}"),
-                            )),
-                        };
-                        match result {
+                        match transport.check_alive(probe(), &mut last_inbound).await {
                             Ok(()) => failures = 0,
                             Err(err) => {
                                 failures += 1;
-                                debug!(failures, error = %err, "icmp keepalive failed");
+                                debug!(failures, error = %err, "session keepalive failed");
                                 if err.kind() != io::ErrorKind::TimedOut
                                     || failures >= KEEPALIVE_FAILURE_THRESHOLD
                                 {
@@ -644,6 +687,21 @@ async fn resolve_keepalive_target(
     }
 }
 
+/// 解析保活目标；解析失败与目标无响应同等对待，不立即判定会话失效。
+async fn resolve_for_probe(
+    resolver: &SessionResolver,
+    target: &IcmpKeepAliveTarget,
+) -> io::Result<Ipv4Addr> {
+    resolve_keepalive_target(resolver, target)
+        .await
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("keepalive target unresolved: {err:?}"),
+            )
+        })
+}
+
 impl From<Ipv4Addr> for IcmpKeepAliveTarget {
     fn from(value: Ipv4Addr) -> Self {
         Self::Ip(value)
@@ -735,6 +793,114 @@ mod tests {
     async fn keepalive_reports_closed_tunnel_immediately() {
         let result = run_keepalive(|_| Some(io::ErrorKind::BrokenPipe), 1).await;
         assert_eq!(result, (5, 5));
+    }
+
+    /// 用固定的服务端行为跑 HTTP 保活，返回收到的请求和判定失效的次数。
+    async fn run_http_keepalive(
+        interval: Duration,
+        connect_error: Option<io::ErrorKind>,
+        response: &'static [u8],
+    ) -> (Vec<(String, String)>, usize) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let transport = TransportStack::new({
+            let requests = Arc::clone(&requests);
+            move |target| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    if let Some(kind) = connect_error {
+                        return Err(kind.into());
+                    }
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            request.push(server.read_u8().await.unwrap());
+                        }
+                        requests.lock().unwrap().push((
+                            format!("{}:{}", target.host(), target.port()),
+                            String::from_utf8(request).unwrap(),
+                        ));
+                        if response.is_empty() {
+                            // 接受连接但始终不回应。
+                            std::future::pending::<()>().await;
+                        }
+                        server.write_all(response).await.unwrap();
+                    });
+                    Ok(VpnStream::new(client))
+                }
+            }
+        });
+        // 默认路由策略会把该目标判为直连，保活仍必须走隧道。
+        let session = EasyConnectSession::new(
+            Ipv4Addr::LOCALHOST,
+            ResourceSet::default(),
+            SessionResolver::new(
+                HashMap::new(),
+                None,
+                HashMap::from([("keep.test".to_string(), "192.0.2.1".parse().unwrap())]),
+            ),
+            transport,
+        );
+        let handle = session.start_http_keepalive_with_failure_handler(
+            "keep.test:8080/ping?a=1".parse().unwrap(),
+            interval,
+            {
+                let failures = Arc::clone(&failures);
+                move || {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        handle.shutdown().await.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        (requests, failures.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_keepalive_sends_get_through_tunnel_at_interval() {
+        let response = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        let (requests, failures) =
+            run_http_keepalive(Duration::from_secs(10), None, response).await;
+        assert_eq!((requests.len(), failures), (5, 0));
+        let (addr, request) = &requests[0];
+        assert_eq!(addr, "192.0.2.1:8080");
+        assert!(request.starts_with("GET /ping?a=1 HTTP/1.1\r\nHost: keep.test:8080\r\n"));
+
+        let (requests, _) = run_http_keepalive(Duration::from_secs(20), None, response).await;
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_keepalive_tolerates_brief_silence_then_fails() {
+        // 每次等 10 秒超时再隔 7 秒：0、17、34 秒发出请求，44 秒时第三次超时。
+        let (requests, failures) = run_http_keepalive(Duration::from_secs(7), None, b"").await;
+        assert_eq!((requests.len(), failures), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_keepalive_distinguishes_refused_target_from_closed_tunnel() {
+        let interval = Duration::from_secs(10);
+        let refused = Some(io::ErrorKind::ConnectionAborted);
+        assert_eq!(run_http_keepalive(interval, refused, b"").await.1, 1);
+        let closed = Some(io::ErrorKind::UnexpectedEof);
+        assert_eq!(run_http_keepalive(interval, closed, b"").await.1, 5);
+    }
+
+    #[test]
+    fn http_keepalive_target_parsing() {
+        for value in ["keep.test", "http://keep.test/", " keep.test:80 "] {
+            assert_eq!(
+                value.parse::<HttpKeepAliveTarget>().unwrap(),
+                "http://keep.test:80/".parse().unwrap()
+            );
+        }
+        for value in ["", "https://keep.test/", "[::1]:80", "keep.test:99999"] {
+            assert!(value.parse::<HttpKeepAliveTarget>().is_err(), "{value}");
+        }
     }
 
     #[tokio::test]

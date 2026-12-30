@@ -27,9 +27,12 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VpnConfig {
     pub server: String,
-    #[serde(default = "default_enable_icmp_keepalive")]
-    pub enable_icmp_keepalive: bool,
+    // 旧配置使用 enable_icmp_keepalive。
+    #[serde(default = "default_enable_keepalive", alias = "enable_icmp_keepalive")]
+    pub enable_keepalive: bool,
     pub default_keepalive_host: Option<String>,
+    #[serde(default = "default_keepalive_interval_secs")]
+    pub keepalive_interval_secs: u64,
     #[serde(default)]
     pub ca_cert: Option<String>,
     #[serde(default)]
@@ -252,11 +255,30 @@ impl AppConfig {
         }
     }
 
-    pub fn icmp_keepalive_target(&self) -> Option<&str> {
-        if !self.vpn.enable_icmp_keepalive {
-            return None;
+    /// 返回保活目标和间隔；关闭保活或未设置目标时返回 `None`。
+    pub fn keepalive(
+        &self,
+    ) -> Result<Option<(smelly_connect::HttpKeepAliveTarget, Duration)>, CliError> {
+        let Some(host) = self
+            .vpn
+            .default_keepalive_host
+            .as_deref()
+            .filter(|_| self.vpn.enable_keepalive)
+        else {
+            return Ok(None);
+        };
+        if self.vpn.keepalive_interval_secs == 0 {
+            return Err(CliError::Config(
+                "vpn.keepalive_interval_secs must be greater than zero".to_string(),
+            ));
         }
-        self.vpn.default_keepalive_host.as_deref()
+        let target = host
+            .parse()
+            .map_err(|err: std::io::Error| CliError::Config(err.to_string()))?;
+        Ok(Some((
+            target,
+            Duration::from_secs(self.vpn.keepalive_interval_secs),
+        )))
     }
 
     pub fn session_connect_timeout(&self) -> Duration {
@@ -290,8 +312,12 @@ impl AppConfig {
     }
 }
 
-fn default_enable_icmp_keepalive() -> bool {
+fn default_enable_keepalive() -> bool {
     true
+}
+
+fn default_keepalive_interval_secs() -> u64 {
+    10
 }
 
 fn load_custom_root_certificates(path: &Path) -> Result<Vec<Vec<u8>>, CliError> {
@@ -355,5 +381,48 @@ pub(crate) fn apply_proxy_overrides(cfg: &mut AppConfig, command: &ProxyCommand)
     }
     if command.allow_all {
         cfg.routing.allow_all = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keepalive_with(
+        vpn: &str,
+    ) -> Result<Option<(smelly_connect::HttpKeepAliveTarget, Duration)>, CliError> {
+        let vpn: VpnConfig = toml::from_str(&format!("server = \"vpn.test\"\n{vpn}")).unwrap();
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../config.toml.example")).unwrap();
+        cfg.vpn = vpn;
+        cfg.keepalive()
+    }
+
+    #[test]
+    fn keepalive_interval_is_configurable() {
+        let host = "default_keepalive_host = \"keep.test\"";
+        let target = "keep.test".parse().unwrap();
+        assert_eq!(
+            keepalive_with(host).unwrap(),
+            Some((target, Duration::from_secs(10)))
+        );
+        let (_, interval) = keepalive_with(&format!("{host}\nkeepalive_interval_secs = 45"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(interval, Duration::from_secs(45));
+        assert!(keepalive_with(&format!("{host}\nkeepalive_interval_secs = 0")).is_err());
+    }
+
+    #[test]
+    fn keepalive_can_be_disabled_by_old_or_new_name() {
+        assert_eq!(keepalive_with("").unwrap(), None);
+        for name in ["enable_keepalive", "enable_icmp_keepalive"] {
+            let vpn = format!("default_keepalive_host = \"keep.test\"\n{name} = false");
+            assert_eq!(keepalive_with(&vpn).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn https_keepalive_target_is_rejected() {
+        assert!(keepalive_with("default_keepalive_host = \"https://keep.test/\"").is_err());
     }
 }

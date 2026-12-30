@@ -33,7 +33,7 @@ use state::{build_pool_summary, state_label};
 pub struct PooledSession {
     account_name: String,
     session: Option<Session>,
-    // Held solely for its Drop side-effect: dropping this stops the ICMP keepalive task.
+    // Held solely for its Drop side-effect: dropping this stops the keepalive task.
     _keepalive: Option<Arc<std::sync::Mutex<smelly_connect::KeepaliveHandle>>>,
 }
 
@@ -90,7 +90,7 @@ pub(crate) struct PoolConfig {
     local_route_overrides: LocalRouteOverrides,
     route_policy: RoutePolicy,
     allow_all_routes: bool,
-    keepalive_target: Option<String>,
+    keepalive: Option<(smelly_connect::HttpKeepAliveTarget, Duration)>,
     server: String,
     server_cert_policy: smelly_connect::ServerCertPolicy,
     min_pool_size: usize,
@@ -127,7 +127,6 @@ impl Drop for SessionPool {
     }
 }
 
-const DEFAULT_SESSION_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const ACQUIRE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(200);
 /// 网关满员时，全池每隔多久用一个账号试探一次。
 const CAPACITY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -229,14 +228,16 @@ impl SessionPool {
             })
             .collect();
 
-        let keepalive_target = cfg.icmp_keepalive_target().map(str::to_owned);
+        let keepalive = cfg
+            .keepalive()
+            .map_err(|err| PoolError::new(err.to_string()))?;
         let config = PoolConfig {
             healthcheck_interval: Duration::from_secs(cfg.pool.healthcheck_interval_secs.max(1)),
             connect_timeout: cfg.session_connect_timeout(),
             local_route_overrides: build_local_route_overrides(&cfg.routing)?,
             route_policy: route_policy_from_default_action(cfg.routing.default_action),
             allow_all_routes: cfg.routing.allow_all,
-            keepalive_target,
+            keepalive,
             server: cfg.vpn.server.clone(),
             server_cert_policy,
             min_pool_size: cfg.pool.min_pool_size,
@@ -433,21 +434,17 @@ impl SessionPool {
         account_name: &str,
         session: &Session,
     ) -> Option<Arc<std::sync::Mutex<smelly_connect::KeepaliveHandle>>> {
-        let target = self.config.keepalive_target.clone()?;
+        let (target, interval) = self.config.keepalive.clone()?;
         let pool = self.clone_with_refcount(false);
         let account_name = account_name.to_string();
         Some(Arc::new(std::sync::Mutex::new(
-            session.start_icmp_keepalive_with_failure_handler(
-                target,
-                DEFAULT_SESSION_KEEPALIVE_INTERVAL,
-                move || {
-                    let pool = pool.clone_with_refcount(false);
-                    let account_name = account_name.clone();
-                    tokio::spawn(async move {
-                        pool.report_failure(&account_name).await;
-                    });
-                },
-            ),
+            session.start_http_keepalive_with_failure_handler(target, interval, move || {
+                let pool = pool.clone_with_refcount(false);
+                let account_name = account_name.clone();
+                tokio::spawn(async move {
+                    pool.report_failure(&account_name).await;
+                });
+            }),
         )))
     }
 
@@ -872,7 +869,7 @@ mod tests {
                 local_route_overrides: LocalRouteOverrides::default(),
                 route_policy: RoutePolicy::default(),
                 allow_all_routes: true,
-                keepalive_target: None,
+                keepalive: None,
                 server: String::new(),
                 server_cert_policy: smelly_connect::ServerCertPolicy::Verify,
                 min_pool_size,

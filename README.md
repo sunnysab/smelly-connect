@@ -84,8 +84,9 @@ curl -x http://127.0.0.1:8080 https://jwxt.sit.edu.cn -I
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `server` | string | **必填** | VPN 服务器地址（不带协议前缀） |
-| `enable_icmp_keepalive` | bool | `true` | ICMP keepalive 总开关 |
-| `default_keepalive_host` | string | — | keepalive 默认目标（如未设置则不启动 ICMP 探测） |
+| `enable_keepalive` | bool | `true` | 保活总开关（兼容旧名 `enable_icmp_keepalive`） |
+| `default_keepalive_host` | string | — | 保活目标，格式为 `[http://]host[:port][/path]`，不支持 HTTPS；未设置则不启动保活 |
+| `keepalive_interval_secs` | u64 | `10` | 两次保活请求之间的等待秒数，必须大于 0 |
 | `ca_cert` | string | — | 自定义 CA 证书路径（PEM 或 DER 格式） |
 | `insecure_skip_verify` | bool | `false` | 跳过服务端证书验证 |
 
@@ -295,7 +296,7 @@ Dead → Idle（退避到期）
 - **在线用户数已满**：网关返回 `Result=0` 和 `Number of licensed users has reached the upper limit!` 时，账号回到 `Idle`，不累加退避。满员期间，全池每隔约 10 秒只用一个账号试探，各账号轮流；试探成功后立即补足其余会话。
 - **凭据错误**：仅当网关返回 `Result=0` 且提示为“密码错误”或 `Invalid username or password!` 时，账号进入 `Disabled`，不再自动重试。修正用户名或密码后重启进程。
 - **其他失败**：未知拒绝、无效响应和连接超时均进入 `Dead`，按指数退避等待。退避到期后，维护任务将账号转回 `Idle`。网关提示文案不同也会走这条路径，请留意登录失败日志。
-- **保活判定**：每 10 秒检查一次 `default_keepalive_host`。目标不回应 ping 时，只要隧道期间收到过其他数据包，就认为会话正常；连续 3 次既无回应也没收到数据，才判定会话失效。隧道本身关闭时立即判定失效。
+- **保活判定**：每隔 `keepalive_interval_secs` 秒经隧道向 `default_keepalive_host` 发送一次 HTTP GET，收到任意状态码的响应即为成功，不跟随重定向。10 秒内没有响应时，只要隧道期间收到过其他数据包，就认为会话正常；连续 3 次既无回应也没收到数据，才判定会话失效，因此间隔越长，发现失效越慢。建联时发现隧道已关闭则立即判定失效。
 - HTTP 空 upstream 返回 `503 Service Unavailable`；SOCKS5 返回 `0x03 Network Unreachable`
 - 听众 fd 耗尽（`EMFILE`/`ENFILE`）时，代理自动退避重试 `accept()`，不会崩溃
 
@@ -364,7 +365,7 @@ sudo useradd --system --home /var/lib/smelly-connect --create-home smelly-connec
 sudo systemctl daemon-reload && sudo systemctl enable --now smelly-connect-cli
 ```
 
-ICMP keepalive 走 smoltcp 用户态栈 + EasyConnect 隧道，不依赖宿主机 raw socket；默认 systemd service 无需额外 capabilities。
+保活请求和 `test icmp` 都走 smoltcp 用户态栈 + EasyConnect 隧道，不依赖宿主机 raw socket；默认 systemd service 无需额外 capabilities。
 
 ## 稳定性脚本
 
